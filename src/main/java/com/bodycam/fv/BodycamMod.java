@@ -7,6 +7,7 @@ import com.mojang.math.Axis;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.renderer.PostChain;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
@@ -30,19 +31,23 @@ public class BodycamMod {
     public static final String MOD_ID = "bodycam";
     public static boolean enabled = true;
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final ResourceLocation FISHEYE_SHADER = ResourceLocation.fromNamespaceAndPath(MOD_ID, "shaders/post/fisheye.json");
     private final Random random = new Random();
 
-    // Физика камеры в стиле Natural Camera + дыхание
+    // Пост-шейдер выпуклости линзы
+    private PostChain fisheyeChain = null;
+    private int lastScreenW = -1;
+    private int lastScreenH = -1;
+    private boolean shaderFailed = false;
+
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f;
     private float smoothWalkBob = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
 
-    // Хотбар
     private int lastSelectedSlot = -1;
     private long lastHudInteractTime = 0L;
     private float hudSlideProgress = 0.0f;
 
-    // Усиленные VHS глитчи
     private long nextGlitchTime = 0L;
     private long glitchEndTime = 0L;
     private float glitchYRatio = 0.5f;
@@ -96,6 +101,45 @@ public class BodycamMod {
     @SubscribeEvent
     public void onMouseScroll(InputEvent.MouseScrollingEvent event) {
         lastHudInteractTime = System.currentTimeMillis();
+    }
+
+    // Применяем выпуклость линзы («рыбий глаз») сразу после рендера 3D-мира и рук
+    @SubscribeEvent
+    public void onRenderLevelStage(RenderLevelStageEvent event) {
+        if (!enabled || shaderFailed) return;
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL) return;
+
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) return;
+
+        int w = mc.getWindow().getWidth();
+        int h = mc.getWindow().getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        try {
+            if (fisheyeChain == null) {
+                fisheyeChain = new PostChain(mc.getTextureManager(), mc.getResourceManager(), mc.getMainRenderTarget(), FISHEYE_SHADER);
+                fisheyeChain.resize(w, h);
+                lastScreenW = w;
+                lastScreenH = h;
+            } else if (w != lastScreenW || h != lastScreenH) {
+                fisheyeChain.resize(w, h);
+                lastScreenW = w;
+                lastScreenH = h;
+            }
+
+            RenderSystem.disableBlend();
+            RenderSystem.disableDepthTest();
+            RenderSystem.resetTextureMatrix();
+            fisheyeChain.process(event.getPartialTick().getGameTimeDeltaTicks());
+            mc.getMainRenderTarget().bindWrite(false);
+        } catch (Throwable t) {
+            shaderFailed = true;
+            if (fisheyeChain != null) {
+                fisheyeChain.close();
+                fisheyeChain = null;
+            }
+        }
     }
 
     @SubscribeEvent
@@ -241,15 +285,12 @@ public class BodycamMod {
 
         RenderSystem.enableBlend();
 
-        // 1. Холодный пленочный тон VHS
         gui.fill(0, 0, w, h, 0x0F111B24);
 
-        // 2. Выраженные сканлайны VHS (через каждые 2 пикселя)
         for (int y = 0; y < h; y += 2) {
             gui.fill(0, y, w, y + 1, 0x11000000);
         }
 
-        // 3. Насыщенное живое зерно матрицы
         for (int i = 0; i < 180; i++) {
             int gx = random.nextInt(Math.max(1, w));
             int gy = random.nextInt(Math.max(1, h));
@@ -257,7 +298,6 @@ public class BodycamMod {
             gui.fill(gx, gy, gx + 1, gy + 1, grainColor);
         }
 
-        // 4. Частые VHS-помехи и трекинг-глитчи
         if (now > nextGlitchTime) {
             nextGlitchTime = now + 2500L + random.nextInt(3000);
             glitchEndTime = now + 140L + random.nextInt(140);
@@ -282,7 +322,6 @@ public class BodycamMod {
             }
         }
 
-        // 5. Горизонтальная виньетка по бокам
         int vignetteWidth = w / 7;
         for (int i = 0; i < vignetteWidth; i++) {
             float ratio = 1.0f - ((float) i / vignetteWidth);
@@ -292,7 +331,6 @@ public class BodycamMod {
             gui.fill(w - i - 1, 0, w - i, h, color);
         }
 
-        // 6. Правый верхний угол: REC, AXON BODY 3, дата, FPS и иконки (центральная точка полностью убрана)
         int rightX = w - 12, topY = 12;
         boolean blink = (now / 700) % 2 == 0;
         String recText = "REC";
