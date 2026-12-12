@@ -2,7 +2,6 @@ package com.bodycam.fv;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
-import com.mojang.math.Axis;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.PostChain;
@@ -20,13 +19,13 @@ import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.*;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.common.NeoForge;
 import org.lwjgl.glfw.GLFW;
 
-import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Random;
@@ -38,11 +37,14 @@ public class BodycamMod {
     private static final ResourceLocation FISHEYE_SHADER = ResourceLocation.fromNamespaceAndPath(MOD_ID, "shaders/post/fisheye.json");
     private final Random random = new Random();
 
+    // Пост-шейдер выпуклости линзы (отключается при наличии Iris, чтобы не чернило небо и горизонт)
     private PostChain fisheyeChain = null;
     private int lastScreenW = -1;
     private int lastScreenH = -1;
     private boolean shaderFailed = false;
+    private final boolean irisInstalled;
 
+    // Физика камеры + шок от урона
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f;
     private float smoothWalkBob = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
@@ -52,6 +54,7 @@ public class BodycamMod {
     private float damageJoltRoll = 0f;
     private float damageJoltPitch = 0f;
 
+    // Хотбар и отслеживание подбора предметов
     private int lastSelectedSlot = -1;
     private long lastHudInteractTime = 0L;
     private float hudSlideProgress = 0.0f;
@@ -59,26 +62,15 @@ public class BodycamMod {
     private final int[] lastHotbarCounts = new int[9];
     private boolean hotbarInitialized = false;
 
+    // VHS глитчи
     private long nextGlitchTime = 0L;
     private long glitchEndTime = 0L;
     private float glitchYRatio = 0.5f;
     private int glitchType = 0;
 
     public BodycamMod(IEventBus modEventBus) {
+        this.irisInstalled = ModList.get().isLoaded("iris") || ModList.get().isLoaded("oculus");
         NeoForge.EVENT_BUS.register(this);
-    }
-
-    private boolean isIrisShaderActive() {
-        try {
-            Class<?> irisApiClass = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
-            Method getInstance = irisApiClass.getMethod("getInstance");
-            Object apiInstance = getInstance.invoke(null);
-            Method isShaderPackInUse = apiInstance.getClass().getMethod("isShaderPackInUse");
-            Object result = isShaderPackInUse.invoke(apiInstance);
-            return result instanceof Boolean b && b;
-        } catch (Throwable ignored) {
-            return false;
-        }
     }
 
     private boolean isHoldingTaczGun(Player player) {
@@ -111,7 +103,6 @@ public class BodycamMod {
     public void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
 
-        // Принудительно держим правую основную руку (исправляет случайное переключение на левую руку)
         if (mc.options.mainHand().get() != HumanoidArm.RIGHT) {
             mc.options.mainHand().set(HumanoidArm.RIGHT);
             mc.options.save();
@@ -183,9 +174,10 @@ public class BodycamMod {
         lastHudInteractTime = System.currentTimeMillis();
     }
 
+    // Если установлен Iris/Oculus — полностью отключаем ванильный PostChain, чтобы небо и горизонт никогда не чернили
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onRenderGuiPre(RenderGuiEvent.Pre event) {
-        if (shaderFailed || isIrisShaderActive()) return;
+        if (shaderFailed || irisInstalled) return;
 
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null || mc.level == null) return;
@@ -295,6 +287,7 @@ public class BodycamMod {
             return;
         }
 
+        // Оставляем только естественный сдвиг инерции без выворачивания плеча руки к камере
         PoseStack poseStack = event.getPoseStack();
         float pt = event.getPartialTick();
         float currentYaw = player.getViewYRot(pt);
@@ -305,20 +298,18 @@ public class BodycamMod {
         prevHandYaw = currentYaw;
         prevHandPitch = currentPitch;
 
-        lagYaw = Mth.lerp(0.14f, lagYaw, Mth.clamp(dYaw * 0.7f, -10.0f, 10.0f));
-        lagPitch = Mth.lerp(0.14f, lagPitch, Mth.clamp(dPitch * 0.7f, -8.0f, 8.0f));
+        lagYaw = Mth.lerp(0.14f, lagYaw, Mth.clamp(dYaw * 0.5f, -8.0f, 8.0f));
+        lagPitch = Mth.lerp(0.14f, lagPitch, Mth.clamp(dPitch * 0.5f, -6.0f, 6.0f));
 
         double dx = player.getX() - player.xo;
         double dz = player.getZ() - player.zo;
         double speed = Math.sqrt(dx * dx + dz * dz);
         float time = (player.tickCount + pt) * 0.32f;
 
-        float swayX = Mth.cos(time) * (0.008f + (float) speed * 0.10f);
-        float swayY = Math.abs(Mth.sin(time)) * (0.006f + (float) speed * 0.08f);
+        float swayX = Mth.cos(time) * (0.005f + (float) speed * 0.08f);
+        float swayY = Math.abs(Mth.sin(time)) * (0.004f + (float) speed * 0.06f);
 
-        poseStack.translate(-swayX - (lagYaw * 0.0035f), -0.02f - swayY + (lagPitch * 0.0035f), 0.0f);
-        poseStack.mulPose(Axis.YP.rotationDegrees(-lagYaw * 0.55f));
-        poseStack.mulPose(Axis.XP.rotationDegrees(-lagPitch * 0.55f));
+        poseStack.translate(-swayX - (lagYaw * 0.0025f), -swayY + (lagPitch * 0.0025f), 0.0f);
     }
     private boolean isHudLayer(ResourceLocation name) {
         return name.equals(VanillaGuiLayers.HOTBAR)
