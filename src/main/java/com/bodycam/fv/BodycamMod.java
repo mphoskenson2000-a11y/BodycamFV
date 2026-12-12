@@ -7,9 +7,11 @@ import com.mojang.math.Axis;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -28,7 +30,9 @@ public class BodycamMod {
     public static boolean enabled = true;
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
+    // Переменные в стиле Natural Camera
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f;
+    private float smoothWalkBob = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
 
     private int lastSelectedSlot = -1;
@@ -46,6 +50,20 @@ public class BodycamMod {
 
     private void onRegisterKeys(RegisterKeyMappingsEvent event) {
         event.register(TOGGLE_KEY);
+    }
+
+    private boolean isHoldingTaczGun(Player player) {
+        if (player == null) return false;
+        ItemStack stack = player.getMainHandItem();
+        if (stack.isEmpty()) return false;
+        ResourceLocation id = BuiltInRegistries.ITEM.getKey(stack.getItem());
+        return id != null && id.getNamespace().equals("tacz");
+    }
+
+    private boolean isAiming(Minecraft mc, Player player) {
+        if (player == null) return false;
+        // Проверяем зажатие ПКМ (прицеливание в TACZ или натяжение лука/арбалета)
+        return mc.options.keyUse.isDown() || player.isUsingItem();
     }
 
     @SubscribeEvent
@@ -88,19 +106,35 @@ public class BodycamMod {
         lastYaw = yaw;
         lastPitch = pitch;
 
-        smoothYaw = Mth.lerp(0.18f, smoothYaw, Mth.clamp(deltaYaw * 0.45f, -6.0f, 6.0f));
-        smoothPitch = Mth.lerp(0.18f, smoothPitch, Mth.clamp(deltaPitch * 0.45f, -5.0f, 5.0f));
+        boolean aiming = isAiming(mc, player);
+        float aimDampen = aiming ? 0.25f : 1.0f; // При прицеливании стабилизируем камеру на 75%
 
-        float targetRoll = (-player.xxa * 2.2f) + (smoothYaw * 0.35f);
-        smoothRoll = Mth.lerp(0.12f, smoothRoll, Mth.clamp(targetRoll, -4.5f, 4.5f));
+        // Плавная инерция камеры (Natural Camera style)
+        smoothYaw = Mth.lerp(0.14f, smoothYaw, Mth.clamp(deltaYaw * 0.35f, -5.0f, 5.0f));
+        smoothPitch = Mth.lerp(0.14f, smoothPitch, Mth.clamp(deltaPitch * 0.35f, -4.0f, 4.0f));
 
-        double speed = player.getDeltaMovement().horizontalDistance();
-        float walkTime = (player.tickCount + pt) * (player.isSprinting() ? 0.58f : 0.42f);
-        float bobIntensity = (float) Mth.clamp(speed * 6.5, 0.0, 1.4);
+        // Мягкий наклон при стрейфе и поворотах
+        float targetRoll = ((-player.xxa * 1.8f) + (smoothYaw * 0.45f)) * aimDampen;
+        smoothRoll = Mth.lerp(0.10f, smoothRoll, Mth.clamp(targetRoll, -4.0f, 4.0f));
 
-        event.setYaw(yaw - smoothYaw * 0.35f);
-        event.setPitch(pitch - smoothPitch * 0.35f + Mth.sin(walkTime * 2.0f) * 0.85f * bobIntensity);
-        event.setRoll(event.getRoll() + smoothRoll + Mth.cos(walkTime) * 1.15f * bobIntensity);
+        // Реальная горизонтальная скорость только по X и Z (исключает ложную тряску на месте!)
+        double dx = player.getX() - player.xo;
+        double dz = player.getZ() - player.zo;
+        double realHorizSpeed = Math.sqrt(dx * dx + dz * dz);
+
+        // Если скорость ничтожно мала или игрок в воздухе — плавно обнуляем качание
+        float targetBob = (player.onGround() && realHorizSpeed > 0.015)
+                ? (float) Mth.clamp(realHorizSpeed * 4.5, 0.0, 1.1)
+                : 0.0f;
+        smoothWalkBob = Mth.lerp(0.15f, smoothWalkBob, targetBob);
+
+        float walkTime = (player.tickCount + pt) * (player.isSprinting() ? 0.52f : 0.38f);
+        float bobPitch = Mth.sin(walkTime * 2.0f) * 0.55f * smoothWalkBob * aimDampen;
+        float bobRoll = Mth.cos(walkTime) * 0.75f * smoothWalkBob * aimDampen;
+
+        event.setYaw(yaw - smoothYaw * 0.30f * aimDampen);
+        event.setPitch(pitch - smoothPitch * 0.30f * aimDampen + bobPitch);
+        event.setRoll(event.getRoll() + smoothRoll + bobRoll);
     }
 
     @SubscribeEvent
@@ -109,6 +143,14 @@ public class BodycamMod {
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
         if (player == null) return;
+
+        // Если в руках оружие из TACZ или игрок целится — полностью отдаем управление рендером самому TACZ,
+        // чтобы прицелы и мушки сидели идеально ровно без сдвигов!
+        if (isHoldingTaczGun(player) || isAiming(mc, player)) {
+            lagYaw = 0f;
+            lagPitch = 0f;
+            return;
+        }
 
         PoseStack poseStack = event.getPoseStack();
         float pt = event.getPartialTick();
@@ -120,17 +162,20 @@ public class BodycamMod {
         prevHandYaw = currentYaw;
         prevHandPitch = currentPitch;
 
-        lagYaw = Mth.lerp(0.14f, lagYaw, Mth.clamp(dYaw * 0.8f, -12.0f, 12.0f));
-        lagPitch = Mth.lerp(0.14f, lagPitch, Mth.clamp(dPitch * 0.8f, -10.0f, 10.0f));
+        lagYaw = Mth.lerp(0.14f, lagYaw, Mth.clamp(dYaw * 0.7f, -10.0f, 10.0f));
+        lagPitch = Mth.lerp(0.14f, lagPitch, Mth.clamp(dPitch * 0.7f, -8.0f, 8.0f));
 
-        double speed = player.getDeltaMovement().horizontalDistance();
-        float time = (player.tickCount + pt) * 0.35f;
-        float swayX = Mth.cos(time) * (0.015f + (float) speed * 0.14f);
-        float swayY = Math.abs(Mth.sin(time)) * (0.012f + (float) speed * 0.12f);
+        double dx = player.getX() - player.xo;
+        double dz = player.getZ() - player.zo;
+        double speed = Math.sqrt(dx * dx + dz * dz);
+        float time = (player.tickCount + pt) * 0.32f;
 
-        poseStack.translate(-swayX - (lagYaw * 0.004f), -0.04f - swayY + (lagPitch * 0.004f), 0.0f);
-        poseStack.mulPose(Axis.YP.rotationDegrees(-lagYaw * 0.65f));
-        poseStack.mulPose(Axis.XP.rotationDegrees(-lagPitch * 0.65f));
+        float swayX = Mth.cos(time) * (0.008f + (float) speed * 0.10f);
+        float swayY = Math.abs(Mth.sin(time)) * (0.006f + (float) speed * 0.08f);
+
+        poseStack.translate(-swayX - (lagYaw * 0.0035f), -0.02f - swayY + (lagPitch * 0.0035f), 0.0f);
+        poseStack.mulPose(Axis.YP.rotationDegrees(-lagYaw * 0.55f));
+        poseStack.mulPose(Axis.XP.rotationDegrees(-lagPitch * 0.55f));
     }
     private boolean isHudLayer(ResourceLocation name) {
         return name.equals(VanillaGuiLayers.HOTBAR)
@@ -189,6 +234,7 @@ public class BodycamMod {
 
         RenderSystem.enableBlend();
 
+        // Горизонтальная виньетка по бокам
         int vignetteWidth = w / 7;
         for (int i = 0; i < vignetteWidth; i++) {
             float ratio = 1.0f - ((float) i / vignetteWidth);
@@ -198,12 +244,16 @@ public class BodycamMod {
             gui.fill(w - i - 1, 0, w - i, h, color);
         }
 
-        int cx = w / 2, cy = h / 2;
-        int dotAlpha = (int) Mth.lerp(hudSlideProgress, 55f, 140f);
-        int bgAlpha = (int) Mth.lerp(hudSlideProgress, 35f, 90f);
-        gui.fill(cx - 1, cy - 1, cx + 2, cy + 2, (bgAlpha << 24));
-        gui.fill(cx, cy, cx + 1, cy + 1, (dotAlpha << 24) | 0x00C8C8C8);
+        // Мрачноватая центральная точка фокуса (скрывается во время прицеливания из TACZ, чтобы не мешать сетке)
+        if (!isAiming(mc, player) || !isHoldingTaczGun(player)) {
+            int cx = w / 2, cy = h / 2;
+            int dotAlpha = (int) Mth.lerp(hudSlideProgress, 55f, 140f);
+            int bgAlpha = (int) Mth.lerp(hudSlideProgress, 35f, 90f);
+            gui.fill(cx - 1, cy - 1, cx + 2, cy + 2, (bgAlpha << 24));
+            gui.fill(cx, cy, cx + 1, cy + 1, (dotAlpha << 24) | 0x00C8C8C8);
+        }
 
+        // Правый верхний угол: REC, AXON BODY 3, время, батарея и микрофон
         int rightX = w - 12, topY = 12;
         boolean blink = (System.currentTimeMillis() / 700) % 2 == 0;
         String recText = "REC";
@@ -229,62 +279,5 @@ public class BodycamMod {
         gui.fill(micX + 2, iconY, micX + 5, iconY + 4, 0x99FFFFFF);
         gui.fill(micX + 1, iconY + 3, micX + 6, iconY + 5, 0x66FFFFFF);
         gui.fill(micX + 3, iconY + 5, micX + 4, iconY + 7, 0x99FFFFFF);
-
-        renderEcg(gui, player, 14, 14);
-    }
-
-    private void renderEcg(GuiGraphics gui, Player player, int x, int y) {
-        float health = player.getHealth();
-        float maxHealth = Math.max(1.0f, player.getMaxHealth());
-        float hpRatio = Mth.clamp(health / maxHealth, 0.0f, 1.0f);
-
-        int width = 64;
-        int height = 20;
-
-        gui.fill(x, y, x + width, y + height, 0x45000000);
-
-        int color;
-        float speed;
-        float amp;
-
-        if (health <= 0.0f || player.isDeadOrDying()) {
-            color = 0xDDAA2222;
-            speed = 0.0f;
-            amp = 0.0f;
-        } else if (hpRatio <= 0.3f) {
-            color = 0xEECC2929;
-            speed = 0.095f;
-            amp = 8.0f;
-        } else if (hpRatio <= 0.65f) {
-            color = 0xDDD9A036;
-            speed = 0.062f;
-            amp = 6.0f;
-        } else {
-            color = 0xCC7EC496;
-            speed = 0.038f;
-            amp = 5.0f;
-        }
-
-        float phase = (System.currentTimeMillis() * speed) % width;
-        int midY = y + height / 2 + 1;
-
-        for (int i = 0; i < width; i++) {
-            float dist = (i - phase + width) % width;
-            int offsetY = 0;
-
-            if (amp > 0.0f) {
-                if (dist > 4 && dist <= 6) offsetY = (int) (-amp * 0.4f);
-                else if (dist > 6 && dist <= 8) offsetY = (int) (amp * 0.3f);
-                else if (dist > 8 && dist <= 10) offsetY = (int) (-amp);
-                else if (dist > 10 && dist <= 12) offsetY = (int) (amp * 0.65f);
-                else if (dist > 14 && dist <= 17) offsetY = (int) (-amp * 0.35f);
-            }
-
-            float trail = 1.0f - (dist / width);
-            int alpha = (int) (Mth.clamp(trail, 0.25f, 1.0f) * ((color >>> 24) & 0xFF));
-            int pxColor = (alpha << 24) | (color & 0x00FFFFFF);
-
-            gui.fill(x + i, midY + offsetY, x + i + 1, midY + offsetY + 2, pxColor);
-        }
     }
 }
