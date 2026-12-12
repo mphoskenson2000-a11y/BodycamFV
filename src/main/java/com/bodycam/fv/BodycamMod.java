@@ -1,6 +1,7 @@
 package com.bodycam.fv;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import net.minecraft.client.KeyMapping;
@@ -30,6 +31,10 @@ public class BodycamMod {
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
 
+    private int lastSelectedSlot = -1;
+    private long lastHudInteractTime = 0L;
+    private float hudSlideProgress = 0.0f;
+
     public static final KeyMapping TOGGLE_KEY = new KeyMapping(
             "key.bodycam.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_B, "key.categories.misc"
     );
@@ -48,6 +53,23 @@ public class BodycamMod {
         while (TOGGLE_KEY.consumeClick()) {
             enabled = !enabled;
         }
+        Minecraft mc = Minecraft.getInstance();
+        Player player = mc.player;
+        if (player == null) return;
+
+        int currentSlot = player.getInventory().selected;
+        if (currentSlot != lastSelectedSlot) {
+            lastSelectedSlot = currentSlot;
+            lastHudInteractTime = System.currentTimeMillis();
+        }
+        if (mc.screen != null) {
+            lastHudInteractTime = System.currentTimeMillis();
+        }
+    }
+
+    @SubscribeEvent
+    public void onMouseScroll(InputEvent.MouseScrollingEvent event) {
+        lastHudInteractTime = System.currentTimeMillis();
     }
 
     @SubscribeEvent
@@ -110,56 +132,86 @@ public class BodycamMod {
         poseStack.mulPose(Axis.YP.rotationDegrees(-lagYaw * 0.65f));
         poseStack.mulPose(Axis.XP.rotationDegrees(-lagPitch * 0.65f));
     }
+    private boolean isHudLayer(ResourceLocation name) {
+        return name.equals(VanillaGuiLayers.HOTBAR)
+                || name.equals(VanillaGuiLayers.PLAYER_HEALTH)
+                || name.equals(VanillaGuiLayers.FOOD_LEVEL)
+                || name.equals(VanillaGuiLayers.ARMOR_LEVEL)
+                || name.equals(VanillaGuiLayers.EXPERIENCE_BAR)
+                || name.equals(VanillaGuiLayers.VEHICLE_HEALTH)
+                || name.equals(VanillaGuiLayers.SELECTED_ITEM_NAME);
+    }
 
     @SubscribeEvent
-    public void onRenderGuiPre(RenderGuiLayerEvent.Pre event) {
+    public void onRenderGuiLayerPre(RenderGuiLayerEvent.Pre event) {
         if (!enabled) return;
-        Minecraft mc = Minecraft.getInstance();
         ResourceLocation name = event.getName();
 
         if (name.equals(VanillaGuiLayers.CROSSHAIR)) {
             event.setCanceled(true);
             return;
         }
-        if (mc.screen == null && (name.equals(VanillaGuiLayers.HOTBAR)
-                || name.equals(VanillaGuiLayers.PLAYER_HEALTH)
-                || name.equals(VanillaGuiLayers.FOOD_LEVEL)
-                || name.equals(VanillaGuiLayers.ARMOR_LEVEL)
-                || name.equals(VanillaGuiLayers.EXPERIENCE_BAR))) {
-            event.setCanceled(true);
+
+        if (isHudLayer(name)) {
+            if (hudSlideProgress <= 0.01f) {
+                event.setCanceled(true);
+            } else {
+                PoseStack pose = event.getGuiGraphics().pose();
+                pose.pushPose();
+                float offsetY = (1.0f - hudSlideProgress) * 55.0f;
+                pose.translate(0.0f, offsetY, 0.0f);
+            }
         }
     }
 
     @SubscribeEvent
-    public void onRenderGuiPost(RenderGuiLayerEvent.Post event) {
-        if (!enabled || !event.getName().equals(VanillaGuiLayers.CAMERA_OVERLAYS)) return;
+    public void onRenderGuiLayerPost(RenderGuiLayerEvent.Post event) {
+        if (!enabled) return;
+        if (isHudLayer(event.getName()) && hudSlideProgress > 0.01f) {
+            event.getGuiGraphics().pose().popPose();
+        }
+    }
+
+    @SubscribeEvent
+    public void onRenderGuiPost(RenderGuiEvent.Post event) {
+        if (!enabled) return;
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
         if (player == null || mc.options.hideGui) return;
+
+        boolean shouldShowHud = (mc.screen != null) || (System.currentTimeMillis() - lastHudInteractTime < 3000L);
+        float targetProgress = shouldShowHud ? 1.0f : 0.0f;
+        hudSlideProgress = Mth.lerp(0.12f, hudSlideProgress, targetProgress);
 
         GuiGraphics gui = event.getGuiGraphics();
         int w = gui.guiWidth();
         int h = gui.guiHeight();
 
+        RenderSystem.enableBlend();
+
         int vignetteWidth = w / 7;
         for (int i = 0; i < vignetteWidth; i++) {
             float ratio = 1.0f - ((float) i / vignetteWidth);
-            int alpha = (int) (ratio * ratio * 150);
+            int alpha = (int) (ratio * ratio * 155);
             int color = (alpha << 24);
             gui.fill(i, 0, i + 1, h, color);
             gui.fill(w - i - 1, 0, w - i, h, color);
         }
 
         int cx = w / 2, cy = h / 2;
-        gui.fill(cx - 1, cy - 1, cx + 2, cy + 2, 0x35000000);
-        gui.fill(cx, cy, cx + 1, cy + 1, 0x55B8B8B8);
+        int dotAlpha = (int) Mth.lerp(hudSlideProgress, 55f, 140f);
+        int bgAlpha = (int) Mth.lerp(hudSlideProgress, 35f, 90f);
+        gui.fill(cx - 1, cy - 1, cx + 2, cy + 2, (bgAlpha << 24));
+        gui.fill(cx, cy, cx + 1, cy + 1, (dotAlpha << 24) | 0x00C8C8C8);
 
         int rightX = w - 12, topY = 12;
         boolean blink = (System.currentTimeMillis() / 700) % 2 == 0;
         String recText = "REC";
         int recWidth = mc.font.width(recText);
         gui.drawString(mc.font, recText, rightX - recWidth, topY, 0xDDEEEEEE, true);
-        if (blink) gui.fill(rightX - recWidth - 9, topY + 2, rightX - recWidth - 4, topY + 7, 0xCC991B1B);
+        if (blink) {
+            gui.fill(rightX - recWidth - 9, topY + 2, rightX - recWidth - 4, topY + 7, 0xCC991B1B);
+        }
 
         String modelText = "AXON BODY 3  X6039B712";
         gui.drawString(mc.font, modelText, rightX - mc.font.width(modelText), topY + 11, 0xBBCCCCCC, true);
@@ -185,14 +237,33 @@ public class BodycamMod {
         float health = player.getHealth();
         float maxHealth = Math.max(1.0f, player.getMaxHealth());
         float hpRatio = Mth.clamp(health / maxHealth, 0.0f, 1.0f);
-        int width = 56, height = 18;
-        gui.fill(x, y, x + width, y + height, 0x33000000);
 
-        int color = (health <= 0f || player.isDeadOrDying()) ? 0xAA882222
-                : (hpRatio <= 0.3f) ? 0xCCAA2222
-                : (hpRatio <= 0.65f) ? 0xCCC49A3A : 0xAA88B89A;
-        float speed = (health <= 0f) ? 0f : (hpRatio <= 0.3f) ? 0.09f : (hpRatio <= 0.65f) ? 0.06f : 0.038f;
-        float amp = (health <= 0f) ? 0f : (hpRatio <= 0.3f) ? 7.0f : (hpRatio <= 0.65f) ? 5.5f : 4.5f;
+        int width = 64;
+        int height = 20;
+
+        gui.fill(x, y, x + width, y + height, 0x45000000);
+
+        int color;
+        float speed;
+        float amp;
+
+        if (health <= 0.0f || player.isDeadOrDying()) {
+            color = 0xDDAA2222;
+            speed = 0.0f;
+            amp = 0.0f;
+        } else if (hpRatio <= 0.3f) {
+            color = 0xEECC2929;
+            speed = 0.095f;
+            amp = 8.0f;
+        } else if (hpRatio <= 0.65f) {
+            color = 0xDDD9A036;
+            speed = 0.062f;
+            amp = 6.0f;
+        } else {
+            color = 0xCC7EC496;
+            speed = 0.038f;
+            amp = 5.0f;
+        }
 
         float phase = (System.currentTimeMillis() * speed) % width;
         int midY = y + height / 2 + 1;
@@ -200,16 +271,20 @@ public class BodycamMod {
         for (int i = 0; i < width; i++) {
             float dist = (i - phase + width) % width;
             int offsetY = 0;
-            if (amp > 0f) {
+
+            if (amp > 0.0f) {
                 if (dist > 4 && dist <= 6) offsetY = (int) (-amp * 0.4f);
                 else if (dist > 6 && dist <= 8) offsetY = (int) (amp * 0.3f);
                 else if (dist > 8 && dist <= 10) offsetY = (int) (-amp);
                 else if (dist > 10 && dist <= 12) offsetY = (int) (amp * 0.65f);
                 else if (dist > 14 && dist <= 17) offsetY = (int) (-amp * 0.35f);
             }
+
             float trail = 1.0f - (dist / width);
             int alpha = (int) (Mth.clamp(trail, 0.25f, 1.0f) * ((color >>> 24) & 0xFF));
-            gui.fill(x + i, midY + offsetY, x + i + 1, midY + offsetY + 1, (alpha << 24) | (color & 0x00FFFFFF));
+            int pxColor = (alpha << 24) | (color & 0x00FFFFFF);
+
+            gui.fill(x + i, midY + offsetY, x + i + 1, midY + offsetY + 2, pxColor);
         }
     }
 }
