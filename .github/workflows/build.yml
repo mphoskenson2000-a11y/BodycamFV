@@ -1,0 +1,20 @@
+name: Build Mod
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+      - run: echo "rootProject.name = 'BodycamFV'" > settings.gradle
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BodycamFV-1.21.1
+          path: build/libs/*.jar
