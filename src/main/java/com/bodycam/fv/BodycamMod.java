@@ -1,10 +1,8 @@
 package com.bodycam.fv;
 
-import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
-import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.PostChain;
@@ -20,7 +18,6 @@ import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.*;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.common.NeoForge;
-import org.lwjgl.glfw.GLFW;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -29,7 +26,6 @@ import java.util.Random;
 @Mod(value = BodycamMod.MOD_ID, dist = Dist.CLIENT)
 public class BodycamMod {
     public static final String MOD_ID = "bodycam";
-    public static boolean enabled = true;
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final ResourceLocation FISHEYE_SHADER = ResourceLocation.fromNamespaceAndPath(MOD_ID, "shaders/post/fisheye.json");
     private final Random random = new Random();
@@ -40,30 +36,29 @@ public class BodycamMod {
     private int lastScreenH = -1;
     private boolean shaderFailed = false;
 
+    // Физика камеры + шок от урона
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f;
     private float smoothWalkBob = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
 
+    private float lastKnownHealth = -1f;
+    private long damageShockUntil = 0L;
+    private float damageJoltRoll = 0f;
+    private float damageJoltPitch = 0f;
+
+    // Хотбар
     private int lastSelectedSlot = -1;
     private long lastHudInteractTime = 0L;
     private float hudSlideProgress = 0.0f;
 
+    // VHS глитчи
     private long nextGlitchTime = 0L;
     private long glitchEndTime = 0L;
     private float glitchYRatio = 0.5f;
     private int glitchType = 0;
 
-    public static final KeyMapping TOGGLE_KEY = new KeyMapping(
-            "key.bodycam.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_B, "key.categories.misc"
-    );
-
     public BodycamMod(IEventBus modEventBus) {
-        modEventBus.addListener(this::onRegisterKeys);
         NeoForge.EVENT_BUS.register(this);
-    }
-
-    private void onRegisterKeys(RegisterKeyMappingsEvent event) {
-        event.register(TOGGLE_KEY);
     }
 
     private boolean isHoldingTaczGun(Player player) {
@@ -81,12 +76,24 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onClientTick(ClientTickEvent.Post event) {
-        while (TOGGLE_KEY.consumeClick()) {
-            enabled = !enabled;
-        }
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
         if (player == null) return;
+
+        // Отслеживаем получение урона по падению ХП (работает на любом сервере)
+        float currentHp = player.getHealth();
+        if (lastKnownHealth > 0f && currentHp < lastKnownHealth - 0.05f) {
+            float dmg = lastKnownHealth - currentHp;
+            float intensity = Mth.clamp(dmg / 6.0f, 0.5f, 1.8f);
+            damageShockUntil = System.currentTimeMillis() + 450L;
+            damageJoltRoll = (random.nextBoolean() ? 1f : -1f) * (6.5f * intensity);
+            damageJoltPitch = -(3.5f + random.nextFloat() * 3.0f) * intensity;
+        }
+        lastKnownHealth = currentHp;
+
+        // Плавное затухание ударного рывка камеры
+        damageJoltRoll = Mth.lerp(0.18f, damageJoltRoll, 0f);
+        damageJoltPitch = Mth.lerp(0.18f, damageJoltPitch, 0f);
 
         int currentSlot = player.getInventory().selected;
         if (currentSlot != lastSelectedSlot) {
@@ -103,10 +110,9 @@ public class BodycamMod {
         lastHudInteractTime = System.currentTimeMillis();
     }
 
-    // Применяем выпуклость линзы («рыбий глаз») сразу после рендера 3D-мира и рук
     @SubscribeEvent
     public void onRenderLevelStage(RenderLevelStageEvent event) {
-        if (!enabled || shaderFailed) return;
+        if (shaderFailed) return;
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL) return;
 
         Minecraft mc = Minecraft.getInstance();
@@ -144,7 +150,6 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onComputeCamera(ViewportEvent.ComputeCameraAngles event) {
-        if (!enabled) return;
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
         if (player == null || !mc.options.getCameraType().isFirstPerson()) return;
@@ -157,6 +162,10 @@ public class BodycamMod {
         float deltaPitch = pitch - lastPitch;
         lastYaw = yaw;
         lastPitch = pitch;
+
+        float hpRatio = Mth.clamp(player.getHealth() / Math.max(1f, player.getMaxHealth()), 0f, 1f);
+        boolean criticalHp = hpRatio <= 0.30f; // 3 сердца и меньше
+        boolean halfHp = hpRatio <= 0.50f;     // половина ХП и меньше
 
         boolean aiming = isAiming(mc, player);
         float aimDampen = aiming ? 0.22f : 1.0f;
@@ -180,18 +189,29 @@ public class BodycamMod {
         float bobPitch = Mth.sin(walkTime * 2.0f) * 0.55f * smoothWalkBob * aimDampen;
         float bobRoll = Mth.cos(walkTime) * 0.78f * smoothWalkBob * aimDampen;
 
-        float breathTime = (player.tickCount + pt) * 0.065f;
-        float breathPitch = Mth.sin(breathTime) * 0.16f * aimDampen;
-        float breathRoll = Mth.cos(breathTime * 0.5f) * 0.12f * aimDampen;
+        // Тяжелое, паническое дыхание и тремор при потере здоровья
+        float breathFreq = criticalHp ? 0.16f : (halfHp ? 0.105f : 0.065f);
+        float breathAmp = criticalHp ? 0.45f : (halfHp ? 0.28f : 0.16f);
+        float breathTime = (player.tickCount + pt) * breathFreq;
 
-        event.setYaw(yaw - smoothYaw * 0.30f * aimDampen);
-        event.setPitch(pitch - smoothPitch * 0.30f * aimDampen + bobPitch + breathPitch);
-        event.setRoll(event.getRoll() + smoothRoll + bobRoll + breathRoll);
+        float breathPitch = Mth.sin(breathTime) * breathAmp * aimDampen;
+        float breathRoll = Mth.cos(breathTime * 0.5f) * (breathAmp * 0.85f) * aimDampen;
+
+        // Нервная микро-дрожь камеры при критически низком ХП
+        float panicTremorYaw = 0f;
+        float panicTremorPitch = 0f;
+        if (criticalHp && !aiming) {
+            panicTremorYaw = (random.nextFloat() - 0.5f) * 0.45f;
+            panicTremorPitch = (random.nextFloat() - 0.5f) * 0.45f;
+        }
+
+        event.setYaw(yaw - smoothYaw * 0.30f * aimDampen + panicTremorYaw);
+        event.setPitch(pitch - smoothPitch * 0.30f * aimDampen + bobPitch + breathPitch + damageJoltPitch + panicTremorPitch);
+        event.setRoll(event.getRoll() + smoothRoll + bobRoll + breathRoll + damageJoltRoll);
     }
 
     @SubscribeEvent
     public void onRenderHand(RenderHandEvent event) {
-        if (!enabled) return;
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
         if (player == null) return;
@@ -227,6 +247,7 @@ public class BodycamMod {
         poseStack.mulPose(Axis.YP.rotationDegrees(-lagYaw * 0.55f));
         poseStack.mulPose(Axis.XP.rotationDegrees(-lagPitch * 0.55f));
     }
+
     private boolean isHudLayer(ResourceLocation name) {
         return name.equals(VanillaGuiLayers.HOTBAR)
                 || name.equals(VanillaGuiLayers.PLAYER_HEALTH)
@@ -239,7 +260,6 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onRenderGuiLayerPre(RenderGuiLayerEvent.Pre event) {
-        if (!enabled) return;
         ResourceLocation name = event.getName();
 
         if (name.equals(VanillaGuiLayers.CROSSHAIR)) {
@@ -261,7 +281,6 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onRenderGuiLayerPost(RenderGuiLayerEvent.Post event) {
-        if (!enabled) return;
         if (isHudLayer(event.getName()) && hudSlideProgress > 0.01f) {
             event.getGuiGraphics().pose().popPose();
         }
@@ -269,7 +288,6 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onRenderGuiPost(RenderGuiEvent.Post event) {
-        if (!enabled) return;
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
         if (player == null || mc.options.hideGui) return;
@@ -279,60 +297,110 @@ public class BodycamMod {
         float targetProgress = shouldShowHud ? 1.0f : 0.0f;
         hudSlideProgress = Mth.lerp(0.12f, hudSlideProgress, targetProgress);
 
+        float hpRatio = Mth.clamp(player.getHealth() / Math.max(1f, player.getMaxHealth()), 0f, 1f);
+        boolean criticalHp = hpRatio <= 0.30f; // 3 сердца и меньше
+        boolean halfHp = hpRatio <= 0.50f;     // половина ХП и меньше
+        boolean inDamageShock = now < damageShockUntil;
+
         GuiGraphics gui = event.getGuiGraphics();
         int w = gui.guiWidth();
         int h = gui.guiHeight();
 
         RenderSystem.enableBlend();
 
-        gui.fill(0, 0, w, h, 0x0F111B24);
+        // 1. Пленочный оттенок (при критическом ХП — тревожный багрово-холодный сдвиг)
+        int tintColor = criticalHp ? 0x16240D12 : (halfHp ? 0x121A151D : 0x0F111B24);
+        gui.fill(0, 0, w, h, tintColor);
 
+        // 2. Сканлайны VHS (усиливаются при ранении)
+        int scanAlpha = criticalHp ? 0x1A000000 : (halfHp ? 0x15000000 : 0x10000000);
         for (int y = 0; y < h; y += 2) {
-            gui.fill(0, y, w, y + 1, 0x11000000);
+            gui.fill(0, y, w, y + 1, scanAlpha);
         }
 
-        for (int i = 0; i < 180; i++) {
+        // 3. Зерно матрицы: при фулл ХП умеренное, на половине усиливается, на 3 сердцах и при уроне — жесткая статика
+        int grainCount = inDamageShock ? 650 : (criticalHp ? 480 : (halfHp ? 290 : 160));
+        int whiteGrain = criticalHp ? 0x2CFFFFFF : 0x1DFFFFFF;
+        int darkGrain = criticalHp ? 0x35000000 : 0x22000000;
+        for (int i = 0; i < grainCount; i++) {
             int gx = random.nextInt(Math.max(1, w));
             int gy = random.nextInt(Math.max(1, h));
-            int grainColor = random.nextBoolean() ? 0x1DFFFFFF : 0x22000000;
-            gui.fill(gx, gy, gx + 1, gy + 1, grainColor);
+            gui.fill(gx, gy, gx + 1, gy + 1, random.nextBoolean() ? whiteGrain : darkGrain);
         }
+
+        // 4. Частота и жесткость VHS-помех зависит от ХП
+        long minDelay = criticalHp ? 350L : (halfHp ? 1100L : 2600L);
+        int randDelay = criticalHp ? 650 : (halfHp ? 1400 : 3000);
 
         if (now > nextGlitchTime) {
-            nextGlitchTime = now + 2500L + random.nextInt(3000);
-            glitchEndTime = now + 140L + random.nextInt(140);
-            glitchYRatio = 0.08f + random.nextFloat() * 0.84f;
+            nextGlitchTime = now + minDelay + random.nextInt(randDelay);
+            glitchEndTime = now + (criticalHp ? 220L : 140L) + random.nextInt(150);
+            glitchYRatio = 0.05f + random.nextFloat() * 0.90f;
             glitchType = random.nextInt(3);
         }
-        if (now < glitchEndTime) {
-            int gy = (int) (h * glitchYRatio) + random.nextInt(9) - 4;
-            gui.fill(0, gy - 1, w, gy, 0x28FF2222);
-            gui.fill(0, gy, w, gy + 2, 0x32FFFFFF);
-            gui.fill(0, gy + 2, w, gy + 3, 0x282266FF);
 
-            if (glitchType == 1) {
-                int gy2 = (gy + h / 3) % Math.max(1, h);
-                gui.fill(0, gy2, w, gy2 + 2, 0x26FFFFFF);
-            } else if (glitchType == 2) {
-                for (int k = 0; k < 5; k++) {
-                    int sx = random.nextInt(Math.max(1, w - 30));
-                    int sy = gy + random.nextInt(25) - 12;
-                    gui.fill(sx, sy, sx + 12 + random.nextInt(25), sy + 1, 0x45FFFFFF);
+        if (now < glitchEndTime || inDamageShock) {
+            int bands = inDamageShock ? 4 : (criticalHp ? 3 : 1);
+            for (int b = 0; b < bands; b++) {
+                int gy = (inDamageShock || b > 0)
+                        ? random.nextInt(Math.max(1, h))
+                        : (int) (h * glitchYRatio) + random.nextInt(11) - 5;
+
+                int barAlpha = (inDamageShock || criticalHp) ? 0x48FFFFFF : 0x30FFFFFF;
+                gui.fill(0, gy - 1, w, gy, 0x35FF1A1A);
+                gui.fill(0, gy, w, gy + 2, barAlpha);
+                gui.fill(0, gy + 2, w, gy + 3, 0x302266FF);
+
+                // Горизонтальные белые «искры» срыва синхронизации
+                int sparks = (inDamageShock || criticalHp) ? 9 : 4;
+                for (int k = 0; k < sparks; k++) {
+                    int sx = random.nextInt(Math.max(1, w - 40));
+                    int sy = gy + random.nextInt(30) - 15;
+                    gui.fill(sx, sy, sx + 15 + random.nextInt(35), sy + 1, 0x55FFFFFF);
                 }
             }
         }
 
-        int vignetteWidth = w / 7;
+        // 5. Виньетка: при низком ХП пульсирует в такт бешеному сердцебиению и давит по краям
+        float heartbeatPulse = 0f;
+        if (criticalHp) {
+            double beat = (now % 520L) / 520.0;
+            heartbeatPulse = (float) Math.pow(Math.sin(beat * Math.PI), 4.0);
+        } else if (halfHp) {
+            double beat = (now % 780L) / 780.0;
+            heartbeatPulse = (float) Math.pow(Math.sin(beat * Math.PI), 4.0) * 0.45f;
+        }
+
+        int vignetteWidth = (int) (w / (criticalHp ? 5.2f : 7.0f));
+        int maxAlpha = (int) (165 + heartbeatPulse * 65);
+        int bloodRed = criticalHp ? (int) (38 + heartbeatPulse * 55) : (halfHp ? 14 : 0);
+
         for (int i = 0; i < vignetteWidth; i++) {
             float ratio = 1.0f - ((float) i / vignetteWidth);
-            int alpha = (int) (ratio * ratio * 165);
-            int color = (alpha << 24);
+            float curve = ratio * ratio;
+            int alpha = Mth.clamp((int) (curve * maxAlpha), 0, 245);
+            int rCol = Mth.clamp((int) (curve * bloodRed), 0, 255);
+            int color = (alpha << 24) | (rCol << 16);
             gui.fill(i, 0, i + 1, h, color);
             gui.fill(w - i - 1, 0, w - i, h, color);
         }
 
+        // Верхняя и нижняя давящая тень при критическом ХП
+        if (criticalHp || inDamageShock) {
+            int topBottomH = h / 9;
+            int edgeAlpha = inDamageShock ? 130 : (int) (75 + heartbeatPulse * 65);
+            for (int y = 0; y < topBottomH; y++) {
+                float ratio = 1.0f - ((float) y / topBottomH);
+                int a = (int) (ratio * ratio * edgeAlpha);
+                int c = (a << 24) | (0x2A0000);
+                gui.fill(0, y, w, y + 1, c);
+                gui.fill(0, h - y - 1, w, h - y, c);
+            }
+        }
+
+        // 6. Правый верхний угол: телеметрия камеры
         int rightX = w - 12, topY = 12;
-        boolean blink = (now / 700) % 2 == 0;
+        boolean blink = (now / (criticalHp ? 350 : 700)) % 2 == 0;
         String recText = "REC";
         int recWidth = mc.font.width(recText);
         gui.drawString(mc.font, recText, rightX - recWidth, topY, 0xDDEEEEEE, true);
@@ -359,5 +427,11 @@ public class BodycamMod {
         gui.fill(micX + 2, iconY, micX + 5, iconY + 4, 0x99FFFFFF);
         gui.fill(micX + 1, iconY + 3, micX + 6, iconY + 5, 0x66FFFFFF);
         gui.fill(micX + 3, iconY + 5, micX + 4, iconY + 7, 0x99FFFFFF);
+
+        // Тревожное предупреждение при критическом здоровье
+        if (criticalHp && blink) {
+            String warnText = "SIGNAL UNSTABLE // CRITICAL";
+            gui.drawString(mc.font, warnText, rightX - mc.font.width(warnText), iconY + 12, 0xCCBB2222, true);
+        }
     }
 }
