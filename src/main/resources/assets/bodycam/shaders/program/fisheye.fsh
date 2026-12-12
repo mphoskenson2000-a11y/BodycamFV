@@ -5,26 +5,41 @@ in vec2 texCoord;
 out vec4 fragColor;
 
 void main() {
-    // Переводим координаты в диапазон от -1 до 1 (центр экрана = 0,0)
+    // Центр экрана в (0,0), диапазон от -1 до 1
     vec2 uv = texCoord * 2.0 - 1.0;
 
-    // Сила выпуклости («рыбий глаз» / эффект старого телевизора).
-    // Если захочешь еще сильнее — увеличь 0.16 до 0.22; если слабее — уменьши до 0.10.
-    float strength = 0.16;
-    float r2 = dot(uv, uv);
+    // Учитываем соотношение сторон экрана, чтобы линза была круглой, а не вытянутой
+    vec2 aspectUV = vec2(uv.x * 1.15, uv.y);
+    float r2 = dot(aspectUV, aspectUV);
 
-    // Бочкообразное искажение с легким зумом, чтобы не было черных дыр по углам
-    vec2 distorted = uv * (1.0 - strength * 0.45 + strength * r2);
+    // Мягкая оптическая дисторсия реального объектива (центр ровный, плавный изгиб только к краям)
+    float k1 = 0.062;
+    float k2 = 0.014;
+    float distortion = 1.0 - (k1 * 0.42) + (k1 * r2) + (k2 * r2 * r2);
+    vec2 warped = uv * distortion;
 
-    // Хроматическая аберрация (легкое расслоение красного и синего по краям линзы)
-    float aberration = 0.0025 * r2;
-    vec2 uvR = (distorted * (1.0 + aberration)) * 0.5 + 0.5;
-    vec2 uvG = distorted * 0.5 + 0.5;
-    vec2 uvB = (distorted * (1.0 - aberration)) * 0.5 + 0.5;
+    // Едва заметная микро-аберрация стекла только на самой периферии
+    float edgeMask = smoothstep(0.35, 1.45, r2);
+    float aberration = 0.00085 * edgeMask;
 
-    float r = texture(DiffuseSampler, clamp(uvR, 0.001, 0.999)).r;
-    float g = texture(DiffuseSampler, clamp(uvG, 0.001, 0.999)).g;
-    float b = texture(DiffuseSampler, clamp(uvB, 0.001, 0.999)).b;
+    vec2 uvR = (warped * (1.0 + aberration)) * 0.5 + 0.5;
+    vec2 uvG = warped * 0.5 + 0.5;
+    vec2 uvB = (warped * (1.0 - aberration)) * 0.5 + 0.5;
 
-    fragColor = vec4(r, g, b, 1.0);
+    vec3 col;
+    col.r = texture(DiffuseSampler, clamp(uvR, 0.001, 0.999)).r;
+    col.g = texture(DiffuseSampler, clamp(uvG, 0.001, 0.999)).g;
+    col.b = texture(DiffuseSampler, clamp(uvB, 0.001, 0.999)).b;
+
+    // Благородная цветокоррекция Bodycam: легкое приглушение кислотных цветов + кинематографичный контраст
+    float luma = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(luma), col, 0.84); // Десатурация на 16%
+    col = pow(max(col, vec3(0.0)), vec3(1.06)); // Чуть более глубокие тени
+    col *= vec3(0.96, 0.99, 1.03); // Легкий холодный оттенок сенсора камеры
+
+    // Естественная оптическая виньетка (затемнение по периметру объектива)
+    float vignette = 1.0 - smoothstep(0.55, 1.65, r2) * 0.42;
+    col *= vignette;
+
+    fragColor = vec4(col, 1.0);
 }
