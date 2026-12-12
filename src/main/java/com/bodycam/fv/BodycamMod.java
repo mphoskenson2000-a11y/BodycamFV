@@ -11,6 +11,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -37,13 +38,11 @@ public class BodycamMod {
     private static final ResourceLocation FISHEYE_SHADER = ResourceLocation.fromNamespaceAndPath(MOD_ID, "shaders/post/fisheye.json");
     private final Random random = new Random();
 
-    // Пост-шейдер выпуклости линзы
     private PostChain fisheyeChain = null;
     private int lastScreenW = -1;
     private int lastScreenH = -1;
     private boolean shaderFailed = false;
 
-    // Физика камеры + шок от урона
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f;
     private float smoothWalkBob = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
@@ -53,7 +52,6 @@ public class BodycamMod {
     private float damageJoltRoll = 0f;
     private float damageJoltPitch = 0f;
 
-    // Хотбар и отслеживание подбора предметов
     private int lastSelectedSlot = -1;
     private long lastHudInteractTime = 0L;
     private float hudSlideProgress = 0.0f;
@@ -61,7 +59,6 @@ public class BodycamMod {
     private final int[] lastHotbarCounts = new int[9];
     private boolean hotbarInitialized = false;
 
-    // VHS глитчи
     private long nextGlitchTime = 0L;
     private long glitchEndTime = 0L;
     private float glitchYRatio = 0.5f;
@@ -71,7 +68,6 @@ public class BodycamMod {
         NeoForge.EVENT_BUS.register(this);
     }
 
-    // Проверка, активен ли сейчас шейдерпак в Iris Shaders (чтобы не конфликтовать с буфером глубины и туманом)
     private boolean isIrisShaderActive() {
         try {
             Class<?> irisApiClass = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
@@ -114,10 +110,21 @@ public class BodycamMod {
     @SubscribeEvent
     public void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
+
+        // Принудительно держим правую основную руку (исправляет случайное переключение на левую руку)
+        if (mc.options.mainHand().get() != HumanoidArm.RIGHT) {
+            mc.options.mainHand().set(HumanoidArm.RIGHT);
+            mc.options.save();
+        }
+
         Player player = mc.player;
         if (player == null) {
             hotbarInitialized = false;
             return;
+        }
+
+        if (player.getMainArm() != HumanoidArm.RIGHT) {
+            player.setMainArm(HumanoidArm.RIGHT);
         }
 
         float currentHp = player.getHealth();
@@ -176,7 +183,6 @@ public class BodycamMod {
         lastHudInteractTime = System.currentTimeMillis();
     }
 
-    // Применяем PostChain только если в Iris не включен сторонний шейдерпак (убирает баг с черными дальними чанками)
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onRenderGuiPre(RenderGuiEvent.Pre event) {
         if (shaderFailed || isIrisShaderActive()) return;
