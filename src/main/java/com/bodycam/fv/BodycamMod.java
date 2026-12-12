@@ -6,11 +6,15 @@ import com.mojang.math.Axis;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.PostChain;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.CustomData;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -18,6 +22,7 @@ import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.*;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.common.NeoForge;
+import org.lwjgl.glfw.GLFW;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -46,10 +51,13 @@ public class BodycamMod {
     private float damageJoltRoll = 0f;
     private float damageJoltPitch = 0f;
 
-    // Хотбар
+    // Хотбар и отслеживание подбора предметов
     private int lastSelectedSlot = -1;
     private long lastHudInteractTime = 0L;
     private float hudSlideProgress = 0.0f;
+    private final Item[] lastHotbarItems = new Item[9];
+    private final int[] lastHotbarCounts = new int[9];
+    private boolean hotbarInitialized = false;
 
     // VHS глитчи
     private long nextGlitchTime = 0L;
@@ -69,6 +77,20 @@ public class BodycamMod {
         return id != null && id.getNamespace().equals("tacz");
     }
 
+    // Проверка, пуст ли магазин оружия TACZ (безопасно через CustomData NBT без жесткой зависимости)
+    private boolean isTaczGunEmpty(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return false;
+        CustomData customData = stack.get(DataComponents.CUSTOM_DATA);
+        if (customData == null) return false;
+        CompoundTag tag = customData.copyTag();
+        if (tag.contains("GunCurrentAmmoCount")) {
+            int ammo = tag.getInt("GunCurrentAmmoCount");
+            boolean hasBulletInBarrel = tag.getBoolean("HasBulletInBarrel");
+            return ammo <= 0 && !hasBulletInBarrel;
+        }
+        return false;
+    }
+
     private boolean isAiming(Minecraft mc, Player player) {
         if (player == null) return false;
         return mc.options.keyUse.isDown() || player.isUsingItem();
@@ -78,9 +100,12 @@ public class BodycamMod {
     public void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
-        if (player == null) return;
+        if (player == null) {
+            hotbarInitialized = false;
+            return;
+        }
 
-        // Отслеживаем получение урона по падению ХП (работает на любом сервере)
+        // 1. Отслеживаем получение урона по падению ХП
         float currentHp = player.getHealth();
         if (lastKnownHealth > 0f && currentHp < lastKnownHealth - 0.05f) {
             float dmg = lastKnownHealth - currentHp;
@@ -91,10 +116,10 @@ public class BodycamMod {
         }
         lastKnownHealth = currentHp;
 
-        // Плавное затухание ударного рывка камеры
         damageJoltRoll = Mth.lerp(0.18f, damageJoltRoll, 0f);
         damageJoltPitch = Mth.lerp(0.18f, damageJoltPitch, 0f);
 
+        // 2. Переключение слота или открытие инвентаря -> выдвигаем хотбар
         int currentSlot = player.getInventory().selected;
         if (currentSlot != lastSelectedSlot) {
             lastSelectedSlot = currentSlot;
@@ -102,6 +127,36 @@ public class BodycamMod {
         }
         if (mc.screen != null) {
             lastHudInteractTime = System.currentTimeMillis();
+        }
+
+        // 3. Отслеживаем подбор нового предмета или увеличение стака в хотбаре -> плавно выкатываем хотбар
+        for (int i = 0; i < 9; i++) {
+            ItemStack slotStack = player.getInventory().getItem(i);
+            Item item = slotStack.getItem();
+            int count = slotStack.getCount();
+
+            if (hotbarInitialized) {
+                if (!slotStack.isEmpty() && (item != lastHotbarItems[i] || count > lastHotbarCounts[i])) {
+                    lastHudInteractTime = System.currentTimeMillis();
+                }
+            }
+            lastHotbarItems[i] = item;
+            lastHotbarCounts[i] = count;
+        }
+        hotbarInitialized = true;
+    }
+
+    // 4. Попытка выстрелить с пустым магазином (нажатие ЛКМ) -> выдвигаем хотбар
+    @SubscribeEvent
+    public void onMouseButton(InputEvent.MouseButton.Pre event) {
+        if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_LEFT && event.getAction() == GLFW.GLFW_PRESS) {
+            Minecraft mc = Minecraft.getInstance();
+            Player player = mc.player;
+            if (player != null && mc.screen == null && isHoldingTaczGun(player)) {
+                if (isTaczGunEmpty(player.getMainHandItem())) {
+                    lastHudInteractTime = System.currentTimeMillis();
+                }
+            }
         }
     }
 
@@ -147,7 +202,6 @@ public class BodycamMod {
             }
         }
     }
-
     @SubscribeEvent
     public void onComputeCamera(ViewportEvent.ComputeCameraAngles event) {
         Minecraft mc = Minecraft.getInstance();
@@ -164,8 +218,8 @@ public class BodycamMod {
         lastPitch = pitch;
 
         float hpRatio = Mth.clamp(player.getHealth() / Math.max(1f, player.getMaxHealth()), 0f, 1f);
-        boolean criticalHp = hpRatio <= 0.30f; // 3 сердца и меньше
-        boolean halfHp = hpRatio <= 0.50f;     // половина ХП и меньше
+        boolean criticalHp = hpRatio <= 0.30f;
+        boolean halfHp = hpRatio <= 0.50f;
 
         boolean aiming = isAiming(mc, player);
         float aimDampen = aiming ? 0.22f : 1.0f;
@@ -189,7 +243,6 @@ public class BodycamMod {
         float bobPitch = Mth.sin(walkTime * 2.0f) * 0.55f * smoothWalkBob * aimDampen;
         float bobRoll = Mth.cos(walkTime) * 0.78f * smoothWalkBob * aimDampen;
 
-        // Тяжелое, паническое дыхание и тремор при потере здоровья
         float breathFreq = criticalHp ? 0.16f : (halfHp ? 0.105f : 0.065f);
         float breathAmp = criticalHp ? 0.45f : (halfHp ? 0.28f : 0.16f);
         float breathTime = (player.tickCount + pt) * breathFreq;
@@ -197,7 +250,6 @@ public class BodycamMod {
         float breathPitch = Mth.sin(breathTime) * breathAmp * aimDampen;
         float breathRoll = Mth.cos(breathTime * 0.5f) * (breathAmp * 0.85f) * aimDampen;
 
-        // Нервная микро-дрожь камеры при критически низком ХП
         float panicTremorYaw = 0f;
         float panicTremorPitch = 0f;
         if (criticalHp && !aiming) {
@@ -247,7 +299,6 @@ public class BodycamMod {
         poseStack.mulPose(Axis.YP.rotationDegrees(-lagYaw * 0.55f));
         poseStack.mulPose(Axis.XP.rotationDegrees(-lagPitch * 0.55f));
     }
-
     private boolean isHudLayer(ResourceLocation name) {
         return name.equals(VanillaGuiLayers.HOTBAR)
                 || name.equals(VanillaGuiLayers.PLAYER_HEALTH)
@@ -298,8 +349,8 @@ public class BodycamMod {
         hudSlideProgress = Mth.lerp(0.12f, hudSlideProgress, targetProgress);
 
         float hpRatio = Mth.clamp(player.getHealth() / Math.max(1f, player.getMaxHealth()), 0f, 1f);
-        boolean criticalHp = hpRatio <= 0.30f; // 3 сердца и меньше
-        boolean halfHp = hpRatio <= 0.50f;     // половина ХП и меньше
+        boolean criticalHp = hpRatio <= 0.30f;
+        boolean halfHp = hpRatio <= 0.50f;
         boolean inDamageShock = now < damageShockUntil;
 
         GuiGraphics gui = event.getGuiGraphics();
@@ -308,17 +359,14 @@ public class BodycamMod {
 
         RenderSystem.enableBlend();
 
-        // 1. Пленочный оттенок (при критическом ХП — тревожный багрово-холодный сдвиг)
         int tintColor = criticalHp ? 0x16240D12 : (halfHp ? 0x121A151D : 0x0F111B24);
         gui.fill(0, 0, w, h, tintColor);
 
-        // 2. Сканлайны VHS (усиливаются при ранении)
         int scanAlpha = criticalHp ? 0x1A000000 : (halfHp ? 0x15000000 : 0x10000000);
         for (int y = 0; y < h; y += 2) {
             gui.fill(0, y, w, y + 1, scanAlpha);
         }
 
-        // 3. Зерно матрицы: при фулл ХП умеренное, на половине усиливается, на 3 сердцах и при уроне — жесткая статика
         int grainCount = inDamageShock ? 650 : (criticalHp ? 480 : (halfHp ? 290 : 160));
         int whiteGrain = criticalHp ? 0x2CFFFFFF : 0x1DFFFFFF;
         int darkGrain = criticalHp ? 0x35000000 : 0x22000000;
@@ -328,7 +376,6 @@ public class BodycamMod {
             gui.fill(gx, gy, gx + 1, gy + 1, random.nextBoolean() ? whiteGrain : darkGrain);
         }
 
-        // 4. Частота и жесткость VHS-помех зависит от ХП
         long minDelay = criticalHp ? 350L : (halfHp ? 1100L : 2600L);
         int randDelay = criticalHp ? 650 : (halfHp ? 1400 : 3000);
 
@@ -351,7 +398,6 @@ public class BodycamMod {
                 gui.fill(0, gy, w, gy + 2, barAlpha);
                 gui.fill(0, gy + 2, w, gy + 3, 0x302266FF);
 
-                // Горизонтальные белые «искры» срыва синхронизации
                 int sparks = (inDamageShock || criticalHp) ? 9 : 4;
                 for (int k = 0; k < sparks; k++) {
                     int sx = random.nextInt(Math.max(1, w - 40));
@@ -361,7 +407,6 @@ public class BodycamMod {
             }
         }
 
-        // 5. Виньетка: при низком ХП пульсирует в такт бешеному сердцебиению и давит по краям
         float heartbeatPulse = 0f;
         if (criticalHp) {
             double beat = (now % 520L) / 520.0;
@@ -385,7 +430,6 @@ public class BodycamMod {
             gui.fill(w - i - 1, 0, w - i, h, color);
         }
 
-        // Верхняя и нижняя давящая тень при критическом ХП
         if (criticalHp || inDamageShock) {
             int topBottomH = h / 9;
             int edgeAlpha = inDamageShock ? 130 : (int) (75 + heartbeatPulse * 65);
@@ -398,7 +442,6 @@ public class BodycamMod {
             }
         }
 
-        // 6. Правый верхний угол: телеметрия камеры
         int rightX = w - 12, topY = 12;
         boolean blink = (now / (criticalHp ? 350 : 700)) % 2 == 0;
         String recText = "REC";
@@ -428,7 +471,6 @@ public class BodycamMod {
         gui.fill(micX + 1, iconY + 3, micX + 6, iconY + 5, 0x66FFFFFF);
         gui.fill(micX + 3, iconY + 5, micX + 4, iconY + 7, 0x99FFFFFF);
 
-        // Тревожное предупреждение при критическом здоровье
         if (criticalHp && blink) {
             String warnText = "SIGNAL UNSTABLE // CRITICAL";
             gui.drawString(mc.font, warnText, rightX - mc.font.width(warnText), iconY + 12, 0xCCBB2222, true);
