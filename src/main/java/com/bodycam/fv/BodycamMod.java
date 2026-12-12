@@ -23,21 +23,29 @@ import org.lwjgl.glfw.GLFW;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Random;
 
 @Mod(value = BodycamMod.MOD_ID, dist = Dist.CLIENT)
 public class BodycamMod {
     public static final String MOD_ID = "bodycam";
     public static boolean enabled = true;
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private final Random random = new Random();
 
-    // Переменные в стиле Natural Camera
+    // Физика камеры в стиле Natural Camera + дыхание
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f;
     private float smoothWalkBob = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
 
+    // Хотбар
     private int lastSelectedSlot = -1;
     private long lastHudInteractTime = 0L;
     private float hudSlideProgress = 0.0f;
+
+    // VHS глитч-полоса
+    private long nextGlitchTime = 0L;
+    private long glitchEndTime = 0L;
+    private float glitchYRatio = 0.5f;
 
     public static final KeyMapping TOGGLE_KEY = new KeyMapping(
             "key.bodycam.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_B, "key.categories.misc"
@@ -62,7 +70,6 @@ public class BodycamMod {
 
     private boolean isAiming(Minecraft mc, Player player) {
         if (player == null) return false;
-        // Проверяем зажатие ПКМ (прицеливание в TACZ или натяжение лука/арбалета)
         return mc.options.keyUse.isDown() || player.isUsingItem();
     }
 
@@ -107,34 +114,38 @@ public class BodycamMod {
         lastPitch = pitch;
 
         boolean aiming = isAiming(mc, player);
-        float aimDampen = aiming ? 0.25f : 1.0f; // При прицеливании стабилизируем камеру на 75%
+        float aimDampen = aiming ? 0.22f : 1.0f;
 
-        // Плавная инерция камеры (Natural Camera style)
+        // Инерция поворота камеры (Natural Camera)
         smoothYaw = Mth.lerp(0.14f, smoothYaw, Mth.clamp(deltaYaw * 0.35f, -5.0f, 5.0f));
         smoothPitch = Mth.lerp(0.14f, smoothPitch, Mth.clamp(deltaPitch * 0.35f, -4.0f, 4.0f));
 
-        // Мягкий наклон при стрейфе и поворотах
-        float targetRoll = ((-player.xxa * 1.8f) + (smoothYaw * 0.45f)) * aimDampen;
-        smoothRoll = Mth.lerp(0.10f, smoothRoll, Mth.clamp(targetRoll, -4.0f, 4.0f));
+        // Мягкий крен при стрейфе и поворотах
+        float targetRoll = ((-player.xxa * 1.9f) + (smoothYaw * 0.45f)) * aimDampen;
+        smoothRoll = Mth.lerp(0.10f, smoothRoll, Mth.clamp(targetRoll, -4.2f, 4.2f));
 
-        // Реальная горизонтальная скорость только по X и Z (исключает ложную тряску на месте!)
+        // Реальная горизонтальная скорость по X и Z
         double dx = player.getX() - player.xo;
         double dz = player.getZ() - player.zo;
         double realHorizSpeed = Math.sqrt(dx * dx + dz * dz);
 
-        // Если скорость ничтожно мала или игрок в воздухе — плавно обнуляем качание
         float targetBob = (player.onGround() && realHorizSpeed > 0.015)
-                ? (float) Mth.clamp(realHorizSpeed * 4.5, 0.0, 1.1)
+                ? (float) Mth.clamp(realHorizSpeed * 4.5, 0.0, 1.15)
                 : 0.0f;
         smoothWalkBob = Mth.lerp(0.15f, smoothWalkBob, targetBob);
 
-        float walkTime = (player.tickCount + pt) * (player.isSprinting() ? 0.52f : 0.38f);
+        float walkTime = (player.tickCount + pt) * (player.isSprinting() ? 0.54f : 0.38f);
         float bobPitch = Mth.sin(walkTime * 2.0f) * 0.55f * smoothWalkBob * aimDampen;
-        float bobRoll = Mth.cos(walkTime) * 0.75f * smoothWalkBob * aimDampen;
+        float bobRoll = Mth.cos(walkTime) * 0.78f * smoothWalkBob * aimDampen;
+
+        // Реалистичное плавное дыхание грудной клетки в покое
+        float breathTime = (player.tickCount + pt) * 0.065f;
+        float breathPitch = Mth.sin(breathTime) * 0.16f * aimDampen;
+        float breathRoll = Mth.cos(breathTime * 0.5f) * 0.12f * aimDampen;
 
         event.setYaw(yaw - smoothYaw * 0.30f * aimDampen);
-        event.setPitch(pitch - smoothPitch * 0.30f * aimDampen + bobPitch);
-        event.setRoll(event.getRoll() + smoothRoll + bobRoll);
+        event.setPitch(pitch - smoothPitch * 0.30f * aimDampen + bobPitch + breathPitch);
+        event.setRoll(event.getRoll() + smoothRoll + bobRoll + breathRoll);
     }
 
     @SubscribeEvent
@@ -144,8 +155,6 @@ public class BodycamMod {
         Player player = mc.player;
         if (player == null) return;
 
-        // Если в руках оружие из TACZ или игрок целится — полностью отдаем управление рендером самому TACZ,
-        // чтобы прицелы и мушки сидели идеально ровно без сдвигов!
         if (isHoldingTaczGun(player) || isAiming(mc, player)) {
             lagYaw = 0f;
             lagPitch = 0f;
@@ -224,7 +233,8 @@ public class BodycamMod {
         Player player = mc.player;
         if (player == null || mc.options.hideGui) return;
 
-        boolean shouldShowHud = (mc.screen != null) || (System.currentTimeMillis() - lastHudInteractTime < 3000L);
+        long now = System.currentTimeMillis();
+        boolean shouldShowHud = (mc.screen != null) || (now - lastHudInteractTime < 3000L);
         float targetProgress = shouldShowHud ? 1.0f : 0.0f;
         hudSlideProgress = Mth.lerp(0.12f, hudSlideProgress, targetProgress);
 
@@ -234,17 +244,45 @@ public class BodycamMod {
 
         RenderSystem.enableBlend();
 
-        // Горизонтальная виньетка по бокам
+        // 1. Легкий VHS-оттенок (холодный пленочный/матричный тон)
+        gui.fill(0, 0, w, h, 0x0B121C22);
+
+        // 2. Тонкие сканлайны VHS (через каждые 3 пикселя)
+        for (int y = 0; y < h; y += 3) {
+            gui.fill(0, y, w, y + 1, 0x0D000000);
+        }
+
+        // 3. Легкое живое зерно матрицы (оптимизированное без потери FPS)
+        for (int i = 0; i < 95; i++) {
+            int gx = random.nextInt(Math.max(1, w));
+            int gy = random.nextInt(Math.max(1, h));
+            int grainColor = random.nextBoolean() ? 0x16FFFFFF : 0x1A000000;
+            gui.fill(gx, gy, gx + 1, gy + 1, grainColor);
+        }
+
+        // 4. Редкая VHS-помеха (полоса трекинга раз в ~12 секунд)
+        if (now > nextGlitchTime) {
+            nextGlitchTime = now + 9000L + random.nextInt(7000);
+            glitchEndTime = now + 110L + random.nextInt(90);
+            glitchYRatio = 0.15f + random.nextFloat() * 0.7f;
+        }
+        if (now < glitchEndTime) {
+            int gy = (int) (h * glitchYRatio) + random.nextInt(5) - 2;
+            gui.fill(0, gy, w, gy + 2, 0x24FFFFFF);
+            gui.fill(0, gy + 2, w, gy + 3, 0x28000000);
+        }
+
+        // 5. Горизонтальная виньетка по бокам
         int vignetteWidth = w / 7;
         for (int i = 0; i < vignetteWidth; i++) {
             float ratio = 1.0f - ((float) i / vignetteWidth);
-            int alpha = (int) (ratio * ratio * 155);
+            int alpha = (int) (ratio * ratio * 165);
             int color = (alpha << 24);
             gui.fill(i, 0, i + 1, h, color);
             gui.fill(w - i - 1, 0, w - i, h, color);
         }
 
-        // Мрачноватая центральная точка фокуса (скрывается во время прицеливания из TACZ, чтобы не мешать сетке)
+        // 6. Мрачноватая центральная точка фокуса (скрывается при прицеливании из TACZ)
         if (!isAiming(mc, player) || !isHoldingTaczGun(player)) {
             int cx = w / 2, cy = h / 2;
             int dotAlpha = (int) Mth.lerp(hudSlideProgress, 55f, 140f);
@@ -253,9 +291,9 @@ public class BodycamMod {
             gui.fill(cx, cy, cx + 1, cy + 1, (dotAlpha << 24) | 0x00C8C8C8);
         }
 
-        // Правый верхний угол: REC, AXON BODY 3, время, батарея и микрофон
+        // 7. Правый верхний угол: REC, AXON BODY 3, время, батарея и микрофон
         int rightX = w - 12, topY = 12;
-        boolean blink = (System.currentTimeMillis() / 700) % 2 == 0;
+        boolean blink = (now / 700) % 2 == 0;
         String recText = "REC";
         int recWidth = mc.font.width(recText);
         gui.drawString(mc.font, recText, rightX - recWidth, topY, 0xDDEEEEEE, true);
