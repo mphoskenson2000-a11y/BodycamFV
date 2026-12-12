@@ -249,7 +249,7 @@ public class BodycamMod {
             gui.fill(0, y, w, y + 1, 0x11000000);
         }
 
-        // 3. Насыщенное живое зерно матрицы (180 частиц на кадр без падения FPS)
+        // 3. Насыщенное живое зерно матрицы
         for (int i = 0; i < 180; i++) {
             int gx = random.nextInt(Math.max(1, w));
             int gy = random.nextInt(Math.max(1, h));
@@ -257,7 +257,7 @@ public class BodycamMod {
             gui.fill(gx, gy, gx + 1, gy + 1, grainColor);
         }
 
-        // 4. Частые VHS-помехи и трекинг-глитчи (каждые 2.5 - 5.5 секунд)
+        // 4. Частые VHS-помехи и трекинг-глитчи
         if (now > nextGlitchTime) {
             nextGlitchTime = now + 2500L + random.nextInt(3000);
             glitchEndTime = now + 140L + random.nextInt(140);
@@ -266,7 +266,6 @@ public class BodycamMod {
         }
         if (now < glitchEndTime) {
             int gy = (int) (h * glitchYRatio) + random.nextInt(9) - 4;
-            // Основная полоса трекинга с хроматическим оттенком (красный/синий сдвиг VHS)
             gui.fill(0, gy - 1, w, gy, 0x28FF2222);
             gui.fill(0, gy, w, gy + 2, 0x32FFFFFF);
             gui.fill(0, gy + 2, w, gy + 3, 0x282266FF);
@@ -275,7 +274,6 @@ public class BodycamMod {
                 int gy2 = (gy + h / 3) % Math.max(1, h);
                 gui.fill(0, gy2, w, gy2 + 2, 0x26FFFFFF);
             } else if (glitchType == 2) {
-                // Короткие горизонтальные белые «искры» помех (dropouts)
                 for (int k = 0; k < 5; k++) {
                     int sx = random.nextInt(Math.max(1, w - 30));
                     int sy = gy + random.nextInt(25) - 12;
@@ -294,16 +292,7 @@ public class BodycamMod {
             gui.fill(w - i - 1, 0, w - i, h, color);
         }
 
-        // 6. Мрачноватая центральная точка фокуса (скрывается при прицеливании из TACZ)
-        if (!isAiming(mc, player) || !isHoldingTaczGun(player)) {
-            int cx = w / 2, cy = h / 2;
-            int dotAlpha = (int) Mth.lerp(hudSlideProgress, 55f, 140f);
-            int bgAlpha = (int) Mth.lerp(hudSlideProgress, 35f, 90f);
-            gui.fill(cx - 1, cy - 1, cx + 2, cy + 2, (bgAlpha << 24));
-            gui.fill(cx, cy, cx + 1, cy + 1, (dotAlpha << 24) | 0x00C8C8C8);
-        }
-
-        // 7. Правый верхний угол: REC, AXON BODY 3, дата, FPS и иконки
+        // 6. Правый верхний угол: REC, AXON BODY 3, дата, FPS и иконки (центральная точка полностью убрана)
         int rightX = w - 12, topY = 12;
         boolean blink = (now / 700) % 2 == 0;
         String recText = "REC";
@@ -319,11 +308,9 @@ public class BodycamMod {
         String dateText = LocalDateTime.now().format(TIME_FORMAT) + " +0300";
         gui.drawString(mc.font, dateText, rightX - mc.font.width(dateText), topY + 22, 0x99BBBBBB, true);
 
-        // Вписанный счетчик FPS в стиле телеметрии камеры
         String fpsText = mc.getFps() + " FPS  |  1080P";
         gui.drawString(mc.font, fpsText, rightX - mc.font.width(fpsText), topY + 33, 0x88A8B8C0, true);
 
-        // Иконки батареи и микрофона аккуратно сдвинуты ниже строки FPS
         int iconY = topY + 46, batX = rightX - 18;
         gui.fill(batX, iconY, batX + 15, iconY + 7, 0x77FFFFFF);
         gui.fill(batX + 1, iconY + 1, batX + 14, iconY + 6, 0xAA000000);
