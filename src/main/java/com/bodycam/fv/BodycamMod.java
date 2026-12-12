@@ -42,10 +42,11 @@ public class BodycamMod {
     private long lastHudInteractTime = 0L;
     private float hudSlideProgress = 0.0f;
 
-    // VHS глитч-полоса
+    // Усиленные VHS глитчи
     private long nextGlitchTime = 0L;
     private long glitchEndTime = 0L;
     private float glitchYRatio = 0.5f;
+    private int glitchType = 0;
 
     public static final KeyMapping TOGGLE_KEY = new KeyMapping(
             "key.bodycam.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_B, "key.categories.misc"
@@ -116,15 +117,12 @@ public class BodycamMod {
         boolean aiming = isAiming(mc, player);
         float aimDampen = aiming ? 0.22f : 1.0f;
 
-        // Инерция поворота камеры (Natural Camera)
         smoothYaw = Mth.lerp(0.14f, smoothYaw, Mth.clamp(deltaYaw * 0.35f, -5.0f, 5.0f));
         smoothPitch = Mth.lerp(0.14f, smoothPitch, Mth.clamp(deltaPitch * 0.35f, -4.0f, 4.0f));
 
-        // Мягкий крен при стрейфе и поворотах
         float targetRoll = ((-player.xxa * 1.9f) + (smoothYaw * 0.45f)) * aimDampen;
         smoothRoll = Mth.lerp(0.10f, smoothRoll, Mth.clamp(targetRoll, -4.2f, 4.2f));
 
-        // Реальная горизонтальная скорость по X и Z
         double dx = player.getX() - player.xo;
         double dz = player.getZ() - player.zo;
         double realHorizSpeed = Math.sqrt(dx * dx + dz * dz);
@@ -138,7 +136,6 @@ public class BodycamMod {
         float bobPitch = Mth.sin(walkTime * 2.0f) * 0.55f * smoothWalkBob * aimDampen;
         float bobRoll = Mth.cos(walkTime) * 0.78f * smoothWalkBob * aimDampen;
 
-        // Реалистичное плавное дыхание грудной клетки в покое
         float breathTime = (player.tickCount + pt) * 0.065f;
         float breathPitch = Mth.sin(breathTime) * 0.16f * aimDampen;
         float breathRoll = Mth.cos(breathTime * 0.5f) * 0.12f * aimDampen;
@@ -244,32 +241,47 @@ public class BodycamMod {
 
         RenderSystem.enableBlend();
 
-        // 1. Легкий VHS-оттенок (холодный пленочный/матричный тон)
-        gui.fill(0, 0, w, h, 0x0B121C22);
+        // 1. Холодный пленочный тон VHS
+        gui.fill(0, 0, w, h, 0x0F111B24);
 
-        // 2. Тонкие сканлайны VHS (через каждые 3 пикселя)
-        for (int y = 0; y < h; y += 3) {
-            gui.fill(0, y, w, y + 1, 0x0D000000);
+        // 2. Выраженные сканлайны VHS (через каждые 2 пикселя)
+        for (int y = 0; y < h; y += 2) {
+            gui.fill(0, y, w, y + 1, 0x11000000);
         }
 
-        // 3. Легкое живое зерно матрицы (оптимизированное без потери FPS)
-        for (int i = 0; i < 95; i++) {
+        // 3. Насыщенное живое зерно матрицы (180 частиц на кадр без падения FPS)
+        for (int i = 0; i < 180; i++) {
             int gx = random.nextInt(Math.max(1, w));
             int gy = random.nextInt(Math.max(1, h));
-            int grainColor = random.nextBoolean() ? 0x16FFFFFF : 0x1A000000;
+            int grainColor = random.nextBoolean() ? 0x1DFFFFFF : 0x22000000;
             gui.fill(gx, gy, gx + 1, gy + 1, grainColor);
         }
 
-        // 4. Редкая VHS-помеха (полоса трекинга раз в ~12 секунд)
+        // 4. Частые VHS-помехи и трекинг-глитчи (каждые 2.5 - 5.5 секунд)
         if (now > nextGlitchTime) {
-            nextGlitchTime = now + 9000L + random.nextInt(7000);
-            glitchEndTime = now + 110L + random.nextInt(90);
-            glitchYRatio = 0.15f + random.nextFloat() * 0.7f;
+            nextGlitchTime = now + 2500L + random.nextInt(3000);
+            glitchEndTime = now + 140L + random.nextInt(140);
+            glitchYRatio = 0.08f + random.nextFloat() * 0.84f;
+            glitchType = random.nextInt(3);
         }
         if (now < glitchEndTime) {
-            int gy = (int) (h * glitchYRatio) + random.nextInt(5) - 2;
-            gui.fill(0, gy, w, gy + 2, 0x24FFFFFF);
-            gui.fill(0, gy + 2, w, gy + 3, 0x28000000);
+            int gy = (int) (h * glitchYRatio) + random.nextInt(9) - 4;
+            // Основная полоса трекинга с хроматическим оттенком (красный/синий сдвиг VHS)
+            gui.fill(0, gy - 1, w, gy, 0x28FF2222);
+            gui.fill(0, gy, w, gy + 2, 0x32FFFFFF);
+            gui.fill(0, gy + 2, w, gy + 3, 0x282266FF);
+
+            if (glitchType == 1) {
+                int gy2 = (gy + h / 3) % Math.max(1, h);
+                gui.fill(0, gy2, w, gy2 + 2, 0x26FFFFFF);
+            } else if (glitchType == 2) {
+                // Короткие горизонтальные белые «искры» помех (dropouts)
+                for (int k = 0; k < 5; k++) {
+                    int sx = random.nextInt(Math.max(1, w - 30));
+                    int sy = gy + random.nextInt(25) - 12;
+                    gui.fill(sx, sy, sx + 12 + random.nextInt(25), sy + 1, 0x45FFFFFF);
+                }
+            }
         }
 
         // 5. Горизонтальная виньетка по бокам
@@ -291,7 +303,7 @@ public class BodycamMod {
             gui.fill(cx, cy, cx + 1, cy + 1, (dotAlpha << 24) | 0x00C8C8C8);
         }
 
-        // 7. Правый верхний угол: REC, AXON BODY 3, время, батарея и микрофон
+        // 7. Правый верхний угол: REC, AXON BODY 3, дата, FPS и иконки
         int rightX = w - 12, topY = 12;
         boolean blink = (now / 700) % 2 == 0;
         String recText = "REC";
@@ -307,7 +319,12 @@ public class BodycamMod {
         String dateText = LocalDateTime.now().format(TIME_FORMAT) + " +0300";
         gui.drawString(mc.font, dateText, rightX - mc.font.width(dateText), topY + 22, 0x99BBBBBB, true);
 
-        int iconY = topY + 35, batX = rightX - 18;
+        // Вписанный счетчик FPS в стиле телеметрии камеры
+        String fpsText = mc.getFps() + " FPS  |  1080P";
+        gui.drawString(mc.font, fpsText, rightX - mc.font.width(fpsText), topY + 33, 0x88A8B8C0, true);
+
+        // Иконки батареи и микрофона аккуратно сдвинуты ниже строки FPS
+        int iconY = topY + 46, batX = rightX - 18;
         gui.fill(batX, iconY, batX + 15, iconY + 7, 0x77FFFFFF);
         gui.fill(batX + 1, iconY + 1, batX + 14, iconY + 6, 0xAA000000);
         gui.fill(batX + 2, iconY + 2, batX + 11, iconY + 5, 0xAAFFFFFF);
