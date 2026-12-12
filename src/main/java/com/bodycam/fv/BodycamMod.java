@@ -16,6 +16,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
@@ -24,6 +25,7 @@ import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.common.NeoForge;
 import org.lwjgl.glfw.GLFW;
 
+import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Random;
@@ -69,6 +71,20 @@ public class BodycamMod {
         NeoForge.EVENT_BUS.register(this);
     }
 
+    // Проверка, активен ли сейчас шейдерпак в Iris Shaders (чтобы не конфликтовать с буфером глубины и туманом)
+    private boolean isIrisShaderActive() {
+        try {
+            Class<?> irisApiClass = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
+            Method getInstance = irisApiClass.getMethod("getInstance");
+            Object apiInstance = getInstance.invoke(null);
+            Method isShaderPackInUse = apiInstance.getClass().getMethod("isShaderPackInUse");
+            Object result = isShaderPackInUse.invoke(apiInstance);
+            return result instanceof Boolean b && b;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private boolean isHoldingTaczGun(Player player) {
         if (player == null) return false;
         ItemStack stack = player.getMainHandItem();
@@ -77,7 +93,6 @@ public class BodycamMod {
         return id != null && id.getNamespace().equals("tacz");
     }
 
-    // Проверка, пуст ли магазин оружия TACZ (безопасно через CustomData NBT без жесткой зависимости)
     private boolean isTaczGunEmpty(ItemStack stack) {
         if (stack == null || stack.isEmpty()) return false;
         CustomData customData = stack.get(DataComponents.CUSTOM_DATA);
@@ -105,7 +120,6 @@ public class BodycamMod {
             return;
         }
 
-        // 1. Отслеживаем получение урона по падению ХП
         float currentHp = player.getHealth();
         if (lastKnownHealth > 0f && currentHp < lastKnownHealth - 0.05f) {
             float dmg = lastKnownHealth - currentHp;
@@ -119,7 +133,6 @@ public class BodycamMod {
         damageJoltRoll = Mth.lerp(0.18f, damageJoltRoll, 0f);
         damageJoltPitch = Mth.lerp(0.18f, damageJoltPitch, 0f);
 
-        // 2. Переключение слота или открытие инвентаря -> выдвигаем хотбар
         int currentSlot = player.getInventory().selected;
         if (currentSlot != lastSelectedSlot) {
             lastSelectedSlot = currentSlot;
@@ -129,7 +142,6 @@ public class BodycamMod {
             lastHudInteractTime = System.currentTimeMillis();
         }
 
-        // 3. Отслеживаем подбор нового предмета или увеличение стака в хотбаре -> плавно выкатываем хотбар
         for (int i = 0; i < 9; i++) {
             ItemStack slotStack = player.getInventory().getItem(i);
             Item item = slotStack.getItem();
@@ -146,7 +158,6 @@ public class BodycamMod {
         hotbarInitialized = true;
     }
 
-    // 4. Попытка выстрелить с пустым магазином (нажатие ЛКМ) -> выдвигаем хотбар
     @SubscribeEvent
     public void onMouseButton(InputEvent.MouseButton.Pre event) {
         if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_LEFT && event.getAction() == GLFW.GLFW_PRESS) {
@@ -165,13 +176,13 @@ public class BodycamMod {
         lastHudInteractTime = System.currentTimeMillis();
     }
 
-    @SubscribeEvent
-    public void onRenderLevelStage(RenderLevelStageEvent event) {
-        if (shaderFailed) return;
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL) return;
+    // Применяем PostChain только если в Iris не включен сторонний шейдерпак (убирает баг с черными дальними чанками)
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public void onRenderGuiPre(RenderGuiEvent.Pre event) {
+        if (shaderFailed || isIrisShaderActive()) return;
 
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null) return;
+        if (mc.player == null || mc.level == null) return;
 
         int w = mc.getWindow().getWidth();
         int h = mc.getWindow().getHeight();
@@ -191,9 +202,13 @@ public class BodycamMod {
 
             RenderSystem.disableBlend();
             RenderSystem.disableDepthTest();
+            RenderSystem.depthMask(false);
             RenderSystem.resetTextureMatrix();
             fisheyeChain.process(event.getPartialTick().getGameTimeDeltaTicks());
             mc.getMainRenderTarget().bindWrite(false);
+            RenderSystem.depthMask(true);
+            RenderSystem.enableDepthTest();
+            RenderSystem.enableBlend();
         } catch (Throwable t) {
             shaderFailed = true;
             if (fisheyeChain != null) {
