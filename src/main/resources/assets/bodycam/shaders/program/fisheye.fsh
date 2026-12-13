@@ -9,15 +9,16 @@ void main() {
     vec2 center = vec2(0.5, 0.5);
     vec2 uv = texCoord - center;
 
-    // Усиленная дисторсия широкоугольной линзы AXON Body 3 (более выраженный рыбий глаз)
+    // Усиленный рыбий глаз AXON Body 3 (без smoothstep — 100% совместимо с OpenGL Minecraft)
     float r2 = dot(uv, uv);
     float distortion = 1.0 + 0.34 * r2 + 0.14 * r2 * r2;
     float zoom = 0.87;
 
     vec2 distortedUV = center + uv * distortion * zoom;
 
-    // Лёгкая хроматическая аберрация на самой кромке линзы
-    float edgeFactor = smoothstep(0.18, 0.72, r2);
+    // Плавная хроматическая аберрация по краям экрана
+    float edge = clamp((r2 - 0.15) / 0.55, 0.0, 1.0);
+    float edgeFactor = edge * edge * (3.0 - 2.0 * edge);
     vec2 caOffset = uv * (0.0085 * edgeFactor);
 
     vec2 uvR = clamp(distortedUV + caOffset, 0.001, 0.999);
