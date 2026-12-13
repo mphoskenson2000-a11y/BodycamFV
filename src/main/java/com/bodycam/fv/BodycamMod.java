@@ -159,9 +159,16 @@ public class BodycamMod {
     @SubscribeEvent
     @SuppressWarnings({"rawtypes", "unchecked"})
     public void onRenderLivingPost(RenderLivingEvent.Post event) {
-        if (thermalSmooth  784.0) return;
+        if (Float.compare(thermalSmooth, 0.05f) == -1) return;
+        Minecraft mc = Minecraft.getInstance();
+        Player player = mc.player;
+        LivingEntity entity = event.getEntity();
+        if (player == null || entity == player) return;
 
-        float fade = Mth.clamp(1.0f - (float) (Math.sqrt(distSq) / 28.0), 0.15f, 1.0f) * thermalSmooth;
+        double dist = Math.sqrt(player.distanceToSqr(entity));
+        if (Double.compare(dist, 28.0) == 1) return;
+
+        float fade = Mth.clamp(1.0f - (float) (dist / 28.0), 0.15f, 1.0f) * thermalSmooth;
         PoseStack pose = event.getPoseStack();
         pose.pushPose();
         RenderSystem.enableBlend();
@@ -189,7 +196,7 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onRenderFog(ViewportEvent.RenderFog event) {
-        if (thermalSmooth <= 0.05f) return;
+        if (Float.compare(thermalSmooth, 0.05f) == -1) return;
         event.setNearPlaneDistance(Mth.lerp(thermalSmooth, event.getNearPlaneDistance(), 2.0f));
         event.setFarPlaneDistance(Mth.lerp(thermalSmooth, event.getFarPlaneDistance(), 24.0f));
         event.setCanceled(true);
@@ -197,7 +204,7 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onFogColor(ViewportEvent.ComputeFogColor event) {
-        if (thermalSmooth <= 0.05f) return;
+        if (Float.compare(thermalSmooth, 0.05f) == -1) return;
         event.setRed(Mth.lerp(thermalSmooth, event.getRed(), 0.06f));
         event.setGreen(Mth.lerp(thermalSmooth, event.getGreen(), 0.06f));
         event.setBlue(Mth.lerp(thermalSmooth, event.getBlue(), 0.07f));
@@ -308,7 +315,7 @@ public class BodycamMod {
         int w = gui.guiWidth(), h = gui.guiHeight();
         RenderSystem.enableBlend();
 
-        if (thermalSmooth > 0.02f) {
+        if (Float.compare(thermalSmooth, 0.02f) == 1) {
             RenderSystem.blendFunc(GlStateManager.SourceFactor.DST_COLOR, GlStateManager.DestFactor.ZERO);
             int val = 255 - (int) (145 * thermalSmooth);
             gui.fill(0, 0, w, h, FastColor.ARGB32.color(255, val, val, val));
