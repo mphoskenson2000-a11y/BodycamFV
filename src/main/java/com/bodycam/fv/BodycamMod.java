@@ -399,7 +399,7 @@ public class BodycamMod {
         if (blink) gui.fill(rx - rw - 9, ty + 2, rx - rw - 4, ty + 7, 0xCC991B1B);
 
         String hex = Integer.toHexString(Math.abs(p.getUUID().hashCode())).toUpperCase();
-        while (hex.length() != 4) hex = "0" + hex;
+        while (hex.length() == 0 || hex.length() == 1 || hex.length() == 2 || hex.length() == 3) hex = "0" + hex;
         String serial = "AXON BODY 3  X603-" + hex.substring(0, 4);
         gui.drawString(mc.font, serial, rx - mc.font.width(serial), ty + 11, 0xBBCCCCCC, true);
 
