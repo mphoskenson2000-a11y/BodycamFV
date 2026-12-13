@@ -4,14 +4,12 @@ import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
-import net.minecraft.client.Camera;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.PostChain;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
@@ -25,11 +23,8 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.ClipContext;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.LightBlock;
-import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
@@ -61,11 +56,10 @@ public class BodycamMod {
 
     private boolean flashlightOn = false;
     private float flashlightSmooth = 0f;
-    private float beamLagYaw = 0f;
-    private float beamLagPitch = 0f;
-
-    private BlockPos currentSpotLightPos = null;
-    private BlockState currentSpotLightOldState = null;
+    private float beamOffsetX = 0f;
+    private float beamOffsetY = 0f;
+    private float smoothBeamRadius = 0.36f;
+    private float smoothBeamIntensity = 0f;
 
     private PostChain fisheyeChain = null;
     private int lastScreenW = -1;
@@ -138,43 +132,6 @@ public class BodycamMod {
         return "AXON BODY 3  X603-" + hex.substring(0, 4);
     }
 
-    private void clearSpotLight(Minecraft mc) {
-        if (currentSpotLightPos != null && mc.level != null) {
-            if (mc.level.getBlockState(currentSpotLightPos).is(Blocks.LIGHT)) {
-                mc.level.setBlock(currentSpotLightPos, currentSpotLightOldState != null ? currentSpotLightOldState : Blocks.AIR.defaultBlockState(), 2);
-            }
-        }
-        currentSpotLightPos = null;
-        currentSpotLightOldState = null;
-    }
-
-    private void updateFocusedSpotLight(Minecraft mc, Player player) {
-        if (mc.level == null || player == null || !flashlightOn) {
-            clearSpotLight(mc);
-            return;
-        }
-
-        Vec3 eye = player.getEyePosition();
-        Vec3 dir = Vec3.directionFromRotation(player.getXRot() + beamLagPitch, player.getYHeadRot() + beamLagYaw).normalize();
-        HitResult hit = mc.level.clip(new ClipContext(eye, eye.add(dir.scale(28.0)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
-
-        if (hit.getType() != HitResult.Type.BLOCK) {
-            clearSpotLight(mc);
-            return;
-        }
-
-        BlockPos targetPos = BlockPos.containing(hit.getLocation().subtract(dir.scale(0.45)));
-        if (targetPos.equals(currentSpotLightPos)) return;
-
-        clearSpotLight(mc);
-        BlockState old = mc.level.getBlockState(targetPos);
-        if (old.isAir()) {
-            currentSpotLightPos = targetPos;
-            currentSpotLightOldState = old;
-            mc.level.setBlock(targetPos, Blocks.LIGHT.defaultBlockState().setValue(LightBlock.LEVEL, 14), 2);
-        }
-    }
-
     @SubscribeEvent
     public void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
@@ -188,7 +145,6 @@ public class BodycamMod {
         if (player == null) {
             hotbarInitialized = false;
             seenProjectiles.clear();
-            currentSpotLightPos = null;
             return;
         }
 
@@ -199,12 +155,7 @@ public class BodycamMod {
         while (FLASHLIGHT_KEY.consumeClick()) {
             flashlightOn = !flashlightOn;
             player.playSound(SoundEvents.UI_BUTTON_CLICK.value(), 0.45f, flashlightOn ? 1.55f : 1.15f);
-            if (!flashlightOn) {
-                clearSpotLight(mc);
-            }
         }
-
-        updateFocusedSpotLight(mc, player);
 
         if (mc.level != null) {
             AABB nearBox = player.getBoundingBox().inflate(3.5);
@@ -276,130 +227,6 @@ public class BodycamMod {
     public void onMouseScroll(InputEvent.MouseScrollingEvent event) {
         lastHudInteractTime = System.currentTimeMillis();
     }
-    @SubscribeEvent
-    public void onRenderLevelStage(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) return;
-        if (flashlightSmooth <= 0.02f) return;
-
-        Minecraft mc = Minecraft.getInstance();
-        Player player = mc.player;
-        if (player == null || mc.level == null) return;
-
-        float pt = event.getPartialTick().getGameTimeDeltaPartialTick(true);
-        Camera cam = event.getCamera();
-        Vec3 camPos = cam.getPosition();
-
-        float yaw = player.getViewYRot(pt) + beamLagYaw;
-        float pitch = player.getViewXRot(pt) + beamLagPitch;
-        Vec3 centerDir = Vec3.directionFromRotation(pitch, yaw).normalize();
-
-        Vec3 worldUp = new Vec3(0, 1, 0);
-        Vec3 right = centerDir.cross(worldUp);
-        if (right.lengthSqr() < 1.0E-4) right = new Vec3(1, 0, 0);
-        else right = right.normalize();
-        Vec3 up = right.cross(centerDir).normalize();
-
-        Vec3 origin = player.getEyePosition(pt).add(right.scale(0.12)).add(up.scale(-0.14));
-
-        int grid = 15;
-        float maxAngleRad = (float) Math.toRadians(14.5);
-
-        Vec3[][] hitPoints = new Vec3[grid][grid];
-        float[][] hitStrength = new float[grid][grid];
-
-        for (int ix = 0; ix < grid; ix++) {
-            float nx = (ix / (float) (grid - 1)) * 2.0f - 1.0f;
-            for (int iy = 0; iy < grid; iy++) {
-                float ny = (iy / (float) (grid - 1)) * 2.0f - 1.0f;
-                float r = (float) Math.sqrt(nx * nx + ny * ny);
-
-                if (r > 1.02f) {
-                    hitStrength[ix][iy] = 0f;
-                    continue;
-                }
-
-                float angX = nx * maxAngleRad;
-                float angY = ny * maxAngleRad;
-                Vec3 rayDir = centerDir
-                        .add(right.scale(Math.tan(angX)))
-                        .add(up.scale(Math.tan(angY)))
-                        .normalize();
-
-                double maxDist = 28.0;
-                HitResult hit = mc.level.clip(new ClipContext(origin, origin.add(rayDir.scale(maxDist)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
-                if (hit.getType() != HitResult.Type.BLOCK) {
-                    hitStrength[ix][iy] = 0f;
-                    continue;
-                }
-
-                BlockHitResult blockHit = (BlockHitResult) hit;
-                Direction face = blockHit.getDirection();
-                Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
-
-                hitPoints[ix][iy] = hit.getLocation().add(normal.scale(0.015));
-
-                double dist = origin.distanceTo(hit.getLocation());
-                float distFade = Mth.clamp(1.0f - (float) (dist / maxDist), 0.0f, 1.0f);
-
-                float radialMask = Mth.clamp(1.0f - r, 0.0f, 1.0f);
-                float core = (float) Math.pow(radialMask, 1.45) * 0.42f;
-                float halo = (float) Math.pow(radialMask, 0.65) * 0.20f;
-
-                hitStrength[ix][iy] = (core + halo) * distFade * flashlightSmooth;
-            }
-        }
-
-        PoseStack pose = event.getPoseStack();
-        pose.pushPose();
-        pose.translate(-camPos.x, -camPos.y, -camPos.z);
-
-        RenderSystem.enableBlend();
-        RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
-        RenderSystem.enableDepthTest();
-        RenderSystem.depthMask(false);
-        RenderSystem.disableCull();
-        RenderSystem.setShader(GameRenderer::getPositionColorShader);
-
-        Matrix4f mat = pose.last().pose();
-        BufferBuilder buf = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
-        boolean hasVertices = false;
-
-        for (int ix = 0; ix < grid - 1; ix++) {
-            for (int iy = 0; iy < grid - 1; iy++) {
-                Vec3 p00 = hitPoints[ix][iy];
-                Vec3 p10 = hitPoints[ix + 1][iy];
-                Vec3 p01 = hitPoints[ix][iy + 1];
-                Vec3 p11 = hitPoints[ix + 1][iy + 1];
-
-                float a00 = hitStrength[ix][iy];
-                float a10 = hitStrength[ix + 1][iy];
-                float a01 = hitStrength[ix][iy + 1];
-                float a11 = hitStrength[ix + 1][iy + 1];
-
-                if (p00 == null || p10 == null || p01 == null || p11 == null) continue;
-                if (a00 <= 0.002f && a10 <= 0.002f && a01 <= 0.002f && a11 <= 0.002f) continue;
-                if (p00.distanceToSqr(p11) > 2.2) continue;
-
-                buf.addVertex(mat, (float) p00.x, (float) p00.y, (float) p00.z).setColor(0.88f, 0.95f, 1.0f, a00);
-                buf.addVertex(mat, (float) p10.x, (float) p10.y, (float) p10.z).setColor(0.88f, 0.95f, 1.0f, a10);
-                buf.addVertex(mat, (float) p11.x, (float) p11.y, (float) p11.z).setColor(0.88f, 0.95f, 1.0f, a11);
-
-                buf.addVertex(mat, (float) p00.x, (float) p00.y, (float) p00.z).setColor(0.88f, 0.95f, 1.0f, a00);
-                buf.addVertex(mat, (float) p11.x, (float) p11.y, (float) p11.z).setColor(0.88f, 0.95f, 1.0f, a11);
-                buf.addVertex(mat, (float) p01.x, (float) p01.y, (float) p01.z).setColor(0.88f, 0.95f, 1.0f, a01);
-                hasVertices = true;
-            }
-        }
-
-        if (hasVertices) {
-            BufferUploader.drawWithShader(buf.buildOrThrow());
-        }
-
-        RenderSystem.enableCull();
-        RenderSystem.depthMask(true);
-        RenderSystem.defaultBlendFunc();
-        pose.popPose();
-    }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onRenderGuiPre(RenderGuiEvent.Pre event) {
@@ -466,8 +293,8 @@ public class BodycamMod {
         smoothYaw = Mth.lerp(0.14f, smoothYaw, Mth.clamp(deltaYaw * 0.35f, -5.0f, 5.0f));
         smoothPitch = Mth.lerp(0.14f, smoothPitch, Mth.clamp(deltaPitch * 0.35f, -4.0f, 4.0f));
 
-        beamLagYaw = Mth.lerp(0.16f, beamLagYaw, -smoothYaw * 1.4f);
-        beamLagPitch = Mth.lerp(0.16f, beamLagPitch, -smoothPitch * 1.4f);
+        beamOffsetX = Mth.lerp(0.16f, beamOffsetX, -smoothYaw * 9.0f);
+        beamOffsetY = Mth.lerp(0.16f, beamOffsetY, -smoothPitch * 9.0f);
 
         float targetRoll = ((-player.xxa * 1.9f) + (smoothYaw * 0.45f)) * aimDampen;
         smoothRoll = Mth.lerp(0.10f, smoothRoll, Mth.clamp(targetRoll, -4.2f, 4.2f));
@@ -577,6 +404,85 @@ public class BodycamMod {
             event.getGuiGraphics().pose().popPose();
         }
     }
+    private void drawSmoothSpotlight(GuiGraphics gui, int screenW, int screenH, float cx, float cy, float maxRadius, float intensity, float darknessMult) {
+        if (intensity <= 0.005f || maxRadius <= 2f) return;
+
+        Matrix4f matrix = gui.pose().last().pose();
+        RenderSystem.enableBlend();
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
+
+        int segments = 96;
+
+        float darkEdgeAlpha = Mth.clamp(0.58f * intensity * darknessMult, 0.0f, 0.68f);
+        if (darkEdgeAlpha > 0.01f) {
+            RenderSystem.defaultBlendFunc();
+            float outerScreen = (float) Math.hypot(screenW, screenH);
+            float innerShadowStart = maxRadius * 0.72f;
+            float innerShadowEnd = maxRadius * 1.45f;
+
+            BufferBuilder bufTrans = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_STRIP, DefaultVertexFormat.POSITION_COLOR);
+            for (int s = 0; s <= segments; s++) {
+                double ang = (Math.PI * 2.0 * s) / segments;
+                float cos = (float) Math.cos(ang);
+                float sin = (float) Math.sin(ang);
+
+                bufTrans.addVertex(matrix, cx + cos * innerShadowEnd, cy + sin * innerShadowEnd, 0f).setColor(0.02f, 0.02f, 0.03f, darkEdgeAlpha);
+                bufTrans.addVertex(matrix, cx + cos * innerShadowStart, cy + sin * innerShadowStart, 0f).setColor(0.02f, 0.02f, 0.03f, 0.0f);
+            }
+            BufferUploader.drawWithShader(bufTrans.buildOrThrow());
+
+            BufferBuilder bufOuter = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_STRIP, DefaultVertexFormat.POSITION_COLOR);
+            for (int s = 0; s <= segments; s++) {
+                double ang = (Math.PI * 2.0 * s) / segments;
+                float cos = (float) Math.cos(ang);
+                float sin = (float) Math.sin(ang);
+
+                bufOuter.addVertex(matrix, cx + cos * outerScreen, cy + sin * outerScreen, 0f).setColor(0.01f, 0.01f, 0.02f, darkEdgeAlpha * 1.15f);
+                bufOuter.addVertex(matrix, cx + cos * innerShadowEnd, cy + sin * innerShadowEnd, 0f).setColor(0.02f, 0.02f, 0.03f, darkEdgeAlpha);
+            }
+            BufferUploader.drawWithShader(bufOuter.buildOrThrow());
+        }
+
+        RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
+
+        int haloRings = 10;
+        for (int rIdx = haloRings; rIdx >= 1; rIdx--) {
+            float tOuter = (float) rIdx / haloRings;
+            float tInner = (float) (rIdx - 1) / haloRings;
+
+            float falloffOuter = (float) Math.pow(1.0f - tOuter, 1.35f);
+            float falloffInner = (float) Math.pow(1.0f - tInner, 1.35f);
+
+            float aOuter = falloffOuter * 0.24f * intensity;
+            float aInner = falloffInner * 0.24f * intensity;
+
+            float radOuter = maxRadius * tOuter;
+            float radInner = maxRadius * tInner;
+
+            BufferBuilder buf = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_STRIP, DefaultVertexFormat.POSITION_COLOR);
+            for (int s = 0; s <= segments; s++) {
+                double ang = (Math.PI * 2.0 * s) / segments;
+                float cos = (float) Math.cos(ang);
+                float sin = (float) Math.sin(ang);
+
+                buf.addVertex(matrix, cx + cos * radOuter, cy + sin * radOuter, 0f).setColor(0.96f, 0.93f, 0.88f, aOuter);
+                buf.addVertex(matrix, cx + cos * radInner, cy + sin * radInner, 0f).setColor(1.0f, 0.97f, 0.92f, aInner);
+            }
+            BufferUploader.drawWithShader(buf.buildOrThrow());
+        }
+
+        float hotRadius = maxRadius * 0.56f;
+        BufferBuilder bufHot = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_FAN, DefaultVertexFormat.POSITION_COLOR);
+        bufHot.addVertex(matrix, cx, cy, 0f).setColor(1.0f, 0.98f, 0.94f, 0.22f * intensity);
+        for (int s = 0; s <= segments; s++) {
+            double ang = (Math.PI * 2.0 * s) / segments;
+            bufHot.addVertex(matrix, cx + (float) Math.cos(ang) * hotRadius, cy + (float) Math.sin(ang) * hotRadius, 0f)
+                  .setColor(1.0f, 0.97f, 0.92f, 0.0f);
+        }
+        BufferUploader.drawWithShader(bufHot.buildOrThrow());
+
+        RenderSystem.defaultBlendFunc();
+    }
     @SubscribeEvent
     public void onRenderGuiPost(RenderGuiEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
@@ -588,7 +494,7 @@ public class BodycamMod {
         float targetProgress = shouldShowHud ? 1.0f : 0.0f;
         hudSlideProgress = Mth.lerp(0.12f, hudSlideProgress, targetProgress);
 
-        flashlightSmooth = Mth.lerp(0.25f, flashlightSmooth, flashlightOn ? 1.0f : 0.0f);
+        flashlightSmooth = Mth.lerp(0.24f, flashlightSmooth, flashlightOn ? 1.0f : 0.0f);
 
         float hpRatio = Mth.clamp(player.getHealth() / Math.max(1f, player.getMaxHealth()), 0f, 1f);
         boolean criticalHp = hpRatio <= 0.30f;
@@ -601,6 +507,38 @@ public class BodycamMod {
         int h = gui.guiHeight();
 
         RenderSystem.enableBlend();
+
+        if (flashlightSmooth > 0.01f && mc.level != null) {
+            Vec3 eye = player.getEyePosition();
+            Vec3 look = player.getLookAngle();
+            double maxRange = 28.0;
+            HitResult hit = mc.level.clip(new ClipContext(eye, eye.add(look.scale(maxRange)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+
+            boolean hitSomething = hit.getType() != HitResult.Type.MISS;
+            double dist = hitSomething ? eye.distanceTo(hit.getLocation()) : maxRange;
+
+            BlockPos targetBlock = BlockPos.containing(hit.getLocation().subtract(look.scale(0.35)));
+            int blockLight = mc.level.getBrightness(LightLayer.BLOCK, targetBlock);
+            int skyLight = mc.level.getBrightness(LightLayer.SKY, targetBlock);
+            float effectiveSky = skyLight * (1.0f - mc.level.getSkyDarken() / 11.0f);
+            float ambientLight = Math.max(blockLight, effectiveSky) / 15.0f;
+            float darknessMult = Mth.clamp(1.25f - ambientLight * 0.95f, 0.15f, 1.25f);
+
+            float nearFactor = Mth.clamp(1.0f - (float) (dist / maxRange), 0.0f, 1.0f);
+            float targetRadiusNorm = Mth.lerp(nearFactor * nearFactor, 0.24f, 0.46f);
+            float targetIntensity = hitSomething
+                    ? (0.55f + nearFactor * 0.45f) * darknessMult
+                    : (0.15f * darknessMult);
+
+            smoothBeamRadius = Mth.lerp(0.18f, smoothBeamRadius, targetRadiusNorm);
+            smoothBeamIntensity = Mth.lerp(0.18f, smoothBeamIntensity, targetIntensity * flashlightSmooth);
+
+            float beamCx = w * 0.5f + beamOffsetX;
+            float beamCy = h * 0.50f + beamOffsetY;
+            float radiusPx = Math.min(w, h) * smoothBeamRadius;
+
+            drawSmoothSpotlight(gui, w, h, beamCx, beamCy, radiusPx, smoothBeamIntensity, darknessMult);
+        }
 
         int tintColor = criticalHp ? 0x16240D12 : (halfHp ? 0x121A151D : 0x0F111B24);
         gui.fill(0, 0, w, h, tintColor);
