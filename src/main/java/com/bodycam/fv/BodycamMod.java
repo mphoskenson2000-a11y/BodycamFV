@@ -1,20 +1,31 @@
 package com.bodycam.fv;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.PostChain;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
@@ -28,7 +39,10 @@ import org.lwjgl.glfw.GLFW;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Random;
+import java.util.Set;
 
 @Mod(value = BodycamMod.MOD_ID, dist = Dist.CLIENT)
 public class BodycamMod {
@@ -37,22 +51,34 @@ public class BodycamMod {
     private static final ResourceLocation FISHEYE_SHADER = ResourceLocation.fromNamespaceAndPath(MOD_ID, "shaders/post/fisheye.json");
     private final Random random = new Random();
 
-    // Пост-шейдер выпуклости линзы (отключается при наличии Iris, чтобы не чернило небо и горизонт)
+    // Клавиша тактического фонарика на нагрудной камере (по умолчанию F)
+    public static final KeyMapping FLASHLIGHT_KEY = new KeyMapping(
+            "key.bodycam.flashlight", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F, "key.categories.misc"
+    );
+
+    private boolean flashlightOn = false;
+    private float flashlightSmooth = 0f;
+    private float beamOffsetX = 0f;
+    private float beamOffsetY = 0f;
+
+    // Пост-шейдер выпуклости линзы
     private PostChain fisheyeChain = null;
     private int lastScreenW = -1;
     private int lastScreenH = -1;
     private boolean shaderFailed = false;
     private final boolean irisInstalled;
 
-    // Физика камеры + шок от урона
+    // Физика камеры + шок от урона и подавления
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f;
     private float smoothWalkBob = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
 
     private float lastKnownHealth = -1f;
     private long damageShockUntil = 0L;
+    private long suppressionGlitchUntil = 0L;
     private float damageJoltRoll = 0f;
     private float damageJoltPitch = 0f;
+    private final Set<Integer> seenProjectiles = new HashSet<>();
 
     // Хотбар и отслеживание подбора предметов
     private int lastSelectedSlot = -1;
@@ -70,9 +96,13 @@ public class BodycamMod {
 
     public BodycamMod(IEventBus modEventBus) {
         this.irisInstalled = ModList.get().isLoaded("iris") || ModList.get().isLoaded("oculus");
+        modEventBus.addListener(this::onRegisterKeys);
         NeoForge.EVENT_BUS.register(this);
     }
 
+    private void onRegisterKeys(RegisterKeyMappingsEvent event) {
+        event.register(FLASHLIGHT_KEY);
+    }
     private boolean isHoldingTaczGun(Player player) {
         if (player == null) return false;
         ItemStack stack = player.getMainHandItem();
@@ -99,6 +129,13 @@ public class BodycamMod {
         return mc.options.keyUse.isDown() || player.isUsingItem();
     }
 
+    private String getPersonalSerial(Player player) {
+        int hash = Math.abs(player.getUUID().hashCode());
+        String hex = Integer.toHexString(hash).toUpperCase();
+        while (hex.length() < 4) hex = "0" + hex;
+        return "AXON BODY 3  X603-" + hex.substring(0, 4);
+    }
+
     @SubscribeEvent
     public void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
@@ -111,6 +148,7 @@ public class BodycamMod {
         Player player = mc.player;
         if (player == null) {
             hotbarInitialized = false;
+            seenProjectiles.clear();
             return;
         }
 
@@ -118,6 +156,29 @@ public class BodycamMod {
             player.setMainArm(HumanoidArm.RIGHT);
         }
 
+        // Переключение тактического фонарика камеры по клавише F со звуковым щелчком
+        while (FLASHLIGHT_KEY.consumeClick()) {
+            flashlightOn = !flashlightOn;
+            player.playSound(SoundEvents.UI_BUTTON_CLICK.value(), 0.45f, flashlightOn ? 1.55f : 1.15f);
+        }
+
+        // Отслеживание пролетающих рядом чужих пуль (эффект подавления / контузии)
+        if (mc.level != null) {
+            AABB nearBox = player.getBoundingBox().inflate(3.5);
+            List<Projectile> nearby = mc.level.getEntitiesOfClass(Projectile.class, nearBox);
+            for (Projectile proj : nearby) {
+                if (proj.getOwner() != player && !seenProjectiles.contains(proj.getId())) {
+                    seenProjectiles.add(proj.getId());
+                    suppressionGlitchUntil = System.currentTimeMillis() + 260L;
+                    damageJoltRoll += (random.nextBoolean() ? 1f : -1f) * 1.8f;
+                }
+            }
+            if (seenProjectiles.size() > 200) {
+                seenProjectiles.clear();
+            }
+        }
+
+        // Отслеживание получения урона
         float currentHp = player.getHealth();
         if (lastKnownHealth > 0f && currentHp < lastKnownHealth - 0.05f) {
             float dmg = lastKnownHealth - currentHp;
@@ -174,7 +235,6 @@ public class BodycamMod {
         lastHudInteractTime = System.currentTimeMillis();
     }
 
-    // Если установлен Iris/Oculus — полностью отключаем ванильный PostChain, чтобы небо и горизонт никогда не чернили
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onRenderGuiPre(RenderGuiEvent.Pre event) {
         if (shaderFailed || irisInstalled) return;
@@ -240,6 +300,10 @@ public class BodycamMod {
         smoothYaw = Mth.lerp(0.14f, smoothYaw, Mth.clamp(deltaYaw * 0.35f, -5.0f, 5.0f));
         smoothPitch = Mth.lerp(0.14f, smoothPitch, Mth.clamp(deltaPitch * 0.35f, -4.0f, 4.0f));
 
+        // Плавная инерция луча фонарика за поворотом корпуса
+        beamOffsetX = Mth.lerp(0.15f, beamOffsetX, -smoothYaw * 6.5f);
+        beamOffsetY = Mth.lerp(0.15f, beamOffsetY, -smoothPitch * 6.5f);
+
         float targetRoll = ((-player.xxa * 1.9f) + (smoothYaw * 0.45f)) * aimDampen;
         smoothRoll = Mth.lerp(0.10f, smoothRoll, Mth.clamp(targetRoll, -4.2f, 4.2f));
 
@@ -287,7 +351,6 @@ public class BodycamMod {
             return;
         }
 
-        // Оставляем только естественный сдвиг инерции без выворачивания плеча руки к камере
         PoseStack poseStack = event.getPoseStack();
         float pt = event.getPartialTick();
         float currentYaw = player.getViewYRot(pt);
@@ -311,6 +374,7 @@ public class BodycamMod {
 
         poseStack.translate(-swayX - (lagYaw * 0.0025f), -swayY + (lagPitch * 0.0025f), 0.0f);
     }
+
     private boolean isHudLayer(ResourceLocation name) {
         return name.equals(VanillaGuiLayers.HOTBAR)
                 || name.equals(VanillaGuiLayers.PLAYER_HEALTH)
@@ -348,7 +412,6 @@ public class BodycamMod {
             event.getGuiGraphics().pose().popPose();
         }
     }
-
     @SubscribeEvent
     public void onRenderGuiPost(RenderGuiEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
@@ -360,10 +423,13 @@ public class BodycamMod {
         float targetProgress = shouldShowHud ? 1.0f : 0.0f;
         hudSlideProgress = Mth.lerp(0.12f, hudSlideProgress, targetProgress);
 
+        flashlightSmooth = Mth.lerp(0.25f, flashlightSmooth, flashlightOn ? 1.0f : 0.0f);
+
         float hpRatio = Mth.clamp(player.getHealth() / Math.max(1f, player.getMaxHealth()), 0f, 1f);
         boolean criticalHp = hpRatio <= 0.30f;
         boolean halfHp = hpRatio <= 0.50f;
         boolean inDamageShock = now < damageShockUntil;
+        boolean inSuppression = now < suppressionGlitchUntil;
 
         GuiGraphics gui = event.getGuiGraphics();
         int w = gui.guiWidth();
@@ -371,14 +437,51 @@ public class BodycamMod {
 
         RenderSystem.enableBlend();
 
+        // 0. Тактический нагрудный фонарик (подсвечивает темноту перед камерой с учетом дистанции до стены)
+        if (flashlightSmooth > 0.02f && mc.level != null) {
+            Vec3 eye = player.getEyePosition();
+            Vec3 look = player.getLookAngle();
+            HitResult hit = mc.level.clip(new ClipContext(eye, eye.add(look.scale(26.0)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+            double dist = hit.getType() == HitResult.Type.MISS ? 26.0 : eye.distanceTo(hit.getLocation());
+
+            BlockPos checkPos = BlockPos.containing(hit.getLocation().subtract(look.scale(0.3)));
+            int blockLight = mc.level.getBrightness(LightLayer.BLOCK, checkPos);
+            int skyLight = mc.level.getBrightness(LightLayer.SKY, checkPos);
+            float darknessFactor = Mth.clamp(1.0f - (Math.max(blockLight, skyLight * 0.7f) / 14.0f), 0.22f, 1.0f);
+
+            // Чем ближе стена — тем ярче отраженный пучок света; в темноте — максимальная засветка
+            float distBoost = Mth.clamp(1.35f - (float) (dist / 26.0) * 0.75f, 0.55f, 1.35f);
+            float beamStrength = flashlightSmooth * darknessFactor * distBoost;
+
+            int beamCx = (int) (w * 0.5f + beamOffsetX);
+            int beamCy = (int) (h * 0.52f + beamOffsetY);
+            int maxR = (int) (Math.min(w, h) * 0.44f);
+
+            // Рисуем мягкое многослойное световое пятно (холодный тактический LED-спектр 0xE8F4FF)
+            int rings = 14;
+            for (int r = rings; r >= 1; r--) {
+                float norm = (float) r / rings;
+                int radX = (int) (maxR * norm * 1.15f);
+                int radY = (int) (maxR * norm);
+                float falloff = (1.0f - norm);
+                int alpha = Mth.clamp((int) (falloff * falloff * 24f * beamStrength), 0, 42);
+                if (alpha > 0) {
+                    gui.fill(beamCx - radX, beamCy - radY, beamCx + radX, beamCy + radY, (alpha << 24) | 0x00E4F2FF);
+                }
+            }
+        }
+
+        // 1. Пленочный оттенок
         int tintColor = criticalHp ? 0x16240D12 : (halfHp ? 0x121A151D : 0x0F111B24);
         gui.fill(0, 0, w, h, tintColor);
 
+        // 2. Сканлайны VHS
         int scanAlpha = criticalHp ? 0x1A000000 : (halfHp ? 0x15000000 : 0x10000000);
         for (int y = 0; y < h; y += 2) {
             gui.fill(0, y, w, y + 1, scanAlpha);
         }
 
+        // 3. Зерно матрицы
         int grainCount = inDamageShock ? 650 : (criticalHp ? 480 : (halfHp ? 290 : 160));
         int whiteGrain = criticalHp ? 0x2CFFFFFF : 0x1DFFFFFF;
         int darkGrain = criticalHp ? 0x35000000 : 0x22000000;
@@ -388,6 +491,7 @@ public class BodycamMod {
             gui.fill(gx, gy, gx + 1, gy + 1, random.nextBoolean() ? whiteGrain : darkGrain);
         }
 
+        // 4. VHS-помехи (зависят от ХП + срабатывают при уроне и пролетающих пулях)
         long minDelay = criticalHp ? 350L : (halfHp ? 1100L : 2600L);
         int randDelay = criticalHp ? 650 : (halfHp ? 1400 : 3000);
 
@@ -398,10 +502,10 @@ public class BodycamMod {
             glitchType = random.nextInt(3);
         }
 
-        if (now < glitchEndTime || inDamageShock) {
-            int bands = inDamageShock ? 4 : (criticalHp ? 3 : 1);
+        if (now < glitchEndTime || inDamageShock || inSuppression) {
+            int bands = inDamageShock ? 4 : (criticalHp ? 3 : (inSuppression ? 2 : 1));
             for (int b = 0; b < bands; b++) {
-                int gy = (inDamageShock || b > 0)
+                int gy = (inDamageShock || inSuppression || b > 0)
                         ? random.nextInt(Math.max(1, h))
                         : (int) (h * glitchYRatio) + random.nextInt(11) - 5;
 
@@ -419,6 +523,7 @@ public class BodycamMod {
             }
         }
 
+        // 5. Виньетка с сердцебиением при ранении
         float heartbeatPulse = 0f;
         if (criticalHp) {
             double beat = (now % 520L) / 520.0;
@@ -454,6 +559,7 @@ public class BodycamMod {
             }
         }
 
+        // 6. Телеметрия камеры
         int rightX = w - 12, topY = 12;
         boolean blink = (now / (criticalHp ? 350 : 700)) % 2 == 0;
         String recText = "REC";
@@ -463,7 +569,7 @@ public class BodycamMod {
             gui.fill(rightX - recWidth - 9, topY + 2, rightX - recWidth - 4, topY + 7, 0xCC991B1B);
         }
 
-        String modelText = "AXON BODY 3  X6039B712";
+        String modelText = getPersonalSerial(player);
         gui.drawString(mc.font, modelText, rightX - mc.font.width(modelText), topY + 11, 0xBBCCCCCC, true);
 
         String dateText = LocalDateTime.now().format(TIME_FORMAT) + " +0300";
@@ -482,6 +588,12 @@ public class BodycamMod {
         gui.fill(micX + 2, iconY, micX + 5, iconY + 4, 0x99FFFFFF);
         gui.fill(micX + 1, iconY + 3, micX + 6, iconY + 5, 0x66FFFFFF);
         gui.fill(micX + 3, iconY + 5, micX + 4, iconY + 7, 0x99FFFFFF);
+
+        // Индикатор включенного фонаря на камере
+        if (flashlightOn) {
+            String lightTag = "[LED ON]";
+            gui.drawString(mc.font, lightTag, micX - mc.font.width(lightTag) - 6, iconY - 1, 0xCCE8F4FF, true);
+        }
 
         if (criticalHp && blink) {
             String warnText = "SIGNAL UNSTABLE // CRITICAL";
