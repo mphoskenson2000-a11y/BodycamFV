@@ -1,7 +1,7 @@
 package com.bodycam.fv;
 
-import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -9,8 +9,10 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.PostChain;
+import net.minecraft.client.renderer.PostPass;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.entity.LivingEntityRenderer;
+import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -37,8 +39,10 @@ import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.common.NeoForge;
 import org.lwjgl.glfw.GLFW;
 
+import java.lang.reflect.Field;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Random;
 
 @Mod(value = BodycamMod.MOD_ID, dist = Dist.CLIENT)
@@ -46,6 +50,7 @@ public class BodycamMod {
     public static final String MOD_ID = "bodycam";
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final ResourceLocation FISHEYE_SHADER = ResourceLocation.fromNamespaceAndPath(MOD_ID, "shaders/post/fisheye.json");
+    private static ResourceLocation WHITE_TEX = null;
     private final Random random = new Random();
 
     public static final KeyMapping THERMAL_KEY = new KeyMapping(
@@ -68,10 +73,21 @@ public class BodycamMod {
     private final IntOpenHashSet seenProjectiles = new IntOpenHashSet();
     private final Item[] lastHotbarItems = new Item[9];
     private final int[] lastHotbarCounts = new int[9];
+
     public BodycamMod(IEventBus modEventBus) {
         this.irisInstalled = ModList.get().isLoaded("iris") || ModList.get().isLoaded("oculus");
         modEventBus.addListener((RegisterKeyMappingsEvent e) -> e.register(THERMAL_KEY));
         NeoForge.EVENT_BUS.register(this);
+    }
+
+    private ResourceLocation getWhiteTexture() {
+        if (WHITE_TEX == null) {
+            NativeImage img = new NativeImage(1, 1, false);
+            img.setPixelRGBA(0, 0, 0xFFFFFFFF);
+            DynamicTexture dyn = new DynamicTexture(img);
+            WHITE_TEX = Minecraft.getInstance().getTextureManager().register("bodycam_white_hot", dyn);
+        }
+        return WHITE_TEX;
     }
 
     private boolean isHoldingTaczGun(Player p) {
@@ -156,6 +172,8 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onMouseScroll(InputEvent.MouseScrollingEvent e) { lastHudInteractTime = System.currentTimeMillis(); }
+
+    // Заливаем живых мобов и игроков чисто-белой текстурой тепловизора (без просвечивания сквозь стены!)
     @SubscribeEvent
     @SuppressWarnings({"rawtypes", "unchecked"})
     public void onRenderLivingPost(RenderLivingEvent.Post event) {
@@ -166,56 +184,53 @@ public class BodycamMod {
         if (player == null || entity == player) return;
 
         double dist = Math.sqrt(player.distanceToSqr(entity));
-        if (Double.compare(dist, 28.0) == 1) return;
+        if (Double.compare(dist, 36.0) == 1) return;
 
-        float fade = Mth.clamp(1.0f - (float) (dist / 28.0), 0.15f, 1.0f) * thermalSmooth;
+        float fade = Mth.clamp(1.0f - (float) (dist / 36.0), 0.25f, 1.0f) * thermalSmooth;
         PoseStack pose = event.getPoseStack();
         pose.pushPose();
-        RenderSystem.enableBlend();
-        RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
         RenderSystem.enableDepthTest();
-        RenderSystem.depthMask(false);
 
         var bufferSource = mc.renderBuffers().bufferSource();
-        int alpha = (int) (235 * fade);
+        int alpha = (int) (245 * fade);
         int whiteHotColor = FastColor.ARGB32.color(alpha, 255, 255, 255);
         LivingEntityRenderer renderer = event.getRenderer();
+
         renderer.getModel().renderToBuffer(
                 pose,
-                bufferSource.getBuffer(RenderType.entityTranslucentEmissive(renderer.getTextureLocation(entity))),
+                bufferSource.getBuffer(RenderType.entityTranslucent(getWhiteTexture())),
                 15728880,
                 OverlayTexture.NO_OVERLAY,
                 whiteHotColor
         );
         bufferSource.endBatch();
-
-        RenderSystem.depthMask(true);
-        RenderSystem.defaultBlendFunc();
         pose.popPose();
     }
 
+    // Ухудшаем дальнюю видимость в тепловизоре (до 12 блоков видно чётко, дальше плотный тёмный туман)
     @SubscribeEvent
     public void onRenderFog(ViewportEvent.RenderFog event) {
         if (Float.compare(thermalSmooth, 0.05f) == -1) return;
-        event.setNearPlaneDistance(Mth.lerp(thermalSmooth, event.getNearPlaneDistance(), 2.0f));
-        event.setFarPlaneDistance(Mth.lerp(thermalSmooth, event.getFarPlaneDistance(), 24.0f));
+        event.setNearPlaneDistance(Mth.lerp(thermalSmooth, event.getNearPlaneDistance(), 12.0f));
+        event.setFarPlaneDistance(Mth.lerp(thermalSmooth, event.getFarPlaneDistance(), 42.0f));
         event.setCanceled(true);
     }
 
     @SubscribeEvent
     public void onFogColor(ViewportEvent.ComputeFogColor event) {
         if (Float.compare(thermalSmooth, 0.05f) == -1) return;
-        event.setRed(Mth.lerp(thermalSmooth, event.getRed(), 0.06f));
-        event.setGreen(Mth.lerp(thermalSmooth, event.getGreen(), 0.06f));
-        event.setBlue(Mth.lerp(thermalSmooth, event.getBlue(), 0.07f));
+        event.setRed(Mth.lerp(thermalSmooth, event.getRed(), 0.08f));
+        event.setGreen(Mth.lerp(thermalSmooth, event.getGreen(), 0.08f));
+        event.setBlue(Mth.lerp(thermalSmooth, event.getBlue(), 0.09f));
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
+    @SuppressWarnings("unchecked")
     public void onRenderGuiPre(RenderGuiEvent.Pre event) {
         if (shaderFailed || irisInstalled) return;
         Minecraft mc = Minecraft.getInstance();
         int w = mc.getWindow().getWidth(), h = mc.getWindow().getHeight();
-        if (mc.player == null || mc.level == null || w <= 0 || h <= 0) return;
+        if (mc.player == null || mc.level == null || w == 0 || h == 0) return;
 
         try {
             if (fisheyeChain == null) {
@@ -224,6 +239,15 @@ public class BodycamMod {
             } else if (w != lastScreenW || h != lastScreenH) {
                 fisheyeChain.resize(w, h); lastScreenW = w; lastScreenH = h;
             }
+
+            Field passesField = PostChain.class.getDeclaredField("passes");
+            passesField.setAccessible(true);
+            List<PostPass> passes = (List<PostPass>) passesField.get(fisheyeChain);
+            if (!passes.isEmpty()) {
+                var uThermal = passes.get(0).getEffect().getUniform("Thermal");
+                if (uThermal != null) uThermal.set(thermalSmooth);
+            }
+
             RenderSystem.disableBlend(); RenderSystem.disableDepthTest(); RenderSystem.depthMask(false); RenderSystem.resetTextureMatrix();
             fisheyeChain.process(event.getPartialTick().getGameTimeDeltaTicks());
             mc.getMainRenderTarget().bindWrite(false);
@@ -245,7 +269,7 @@ public class BodycamMod {
         lastYaw = yaw; lastPitch = pitch;
 
         float hpRatio = Mth.clamp(p.getHealth() / Math.max(1f, p.getMaxHealth()), 0f, 1f);
-        boolean crit = hpRatio <= 0.30f, half = hpRatio <= 0.50f, aim = isAiming(mc, p);
+        boolean crit = Float.compare(hpRatio, 0.30f) != 1, half = Float.compare(hpRatio, 0.50f) != 1, aim = isAiming(mc, p);
         float damp = aim ? 0.22f : 1.0f;
 
         smoothYaw = Mth.lerp(0.14f, smoothYaw, Mth.clamp(dYaw * 0.35f, -5f, 5f));
@@ -253,7 +277,7 @@ public class BodycamMod {
         smoothRoll = Mth.lerp(0.10f, smoothRoll, Mth.clamp(((-p.xxa * 1.9f) + (smoothYaw * 0.45f)) * damp, -4.2f, 4.2f));
 
         double spd = Math.hypot(p.getX() - p.xo, p.getZ() - p.zo);
-        smoothWalkBob = Mth.lerp(0.15f, smoothWalkBob, (p.onGround() && spd > 0.015) ? (float) Mth.clamp(spd * 4.5, 0.0, 1.15) : 0f);
+        smoothWalkBob = Mth.lerp(0.15f, smoothWalkBob, (p.onGround() && Double.compare(spd, 0.015) == 1) ? (float) Mth.clamp(spd * 4.5, 0.0, 1.15) : 0f);
         float walkTime = (p.tickCount + pt) * (p.isSprinting() ? 0.54f : 0.38f);
 
         float bTime = (p.tickCount + pt) * (crit ? 0.16f : (half ? 0.105f : 0.065f));
@@ -265,6 +289,7 @@ public class BodycamMod {
         event.setPitch(pitch - smoothPitch * 0.30f * damp + Mth.sin(walkTime * 2f) * 0.55f * smoothWalkBob * damp + Mth.sin(bTime) * bAmp * damp + damageJoltPitch + tPitch);
         event.setRoll(event.getRoll() + smoothRoll + Mth.cos(walkTime) * 0.78f * smoothWalkBob * damp + Mth.cos(bTime * 0.5f) * bAmp * 0.85f * damp + damageJoltRoll);
     }
+
     @SubscribeEvent
     public void onRenderHand(RenderHandEvent event) {
         Minecraft mc = Minecraft.getInstance();
@@ -290,13 +315,13 @@ public class BodycamMod {
     public void onRenderGuiLayerPre(RenderGuiLayerEvent.Pre e) {
         if (e.getName().equals(VanillaGuiLayers.CROSSHAIR)) { e.setCanceled(true); return; }
         if (isHud(e.getName())) {
-            if (hudSlideProgress <= 0.01f) e.setCanceled(true);
+            if (Float.compare(hudSlideProgress, 0.01f) != 1) e.setCanceled(true);
             else { e.getGuiGraphics().pose().pushPose(); e.getGuiGraphics().pose().translate(0f, (1f - hudSlideProgress) * 55f, 0f); }
         }
     }
 
     @SubscribeEvent
-    public void onRenderGuiLayerPost(RenderGuiLayerEvent.Post e) { if (isHud(e.getName()) && hudSlideProgress > 0.01f) e.getGuiGraphics().pose().popPose(); }
+    public void onRenderGuiLayerPost(RenderGuiLayerEvent.Post e) { if (isHud(e.getName()) && Float.compare(hudSlideProgress, 0.01f) == 1) e.getGuiGraphics().pose().popPose(); }
 
     @SubscribeEvent
     public void onRenderGuiPost(RenderGuiEvent.Post event) {
@@ -305,45 +330,40 @@ public class BodycamMod {
         if (p == null || mc.options.hideGui) return;
 
         long now = System.currentTimeMillis();
-        hudSlideProgress = Mth.lerp(0.12f, hudSlideProgress, (mc.screen != null || now - lastHudInteractTime < 3000L) ? 1f : 0f);
+        boolean showHud = (mc.screen != null) || (Long.compare(now - lastHudInteractTime, 3000L) == -1);
+        hudSlideProgress = Mth.lerp(0.12f, hudSlideProgress, showHud ? 1f : 0f);
         thermalSmooth = Mth.lerp(0.22f, thermalSmooth, thermalOn ? 1f : 0f);
 
         float hpRatio = Mth.clamp(p.getHealth() / Math.max(1f, p.getMaxHealth()), 0f, 1f);
-        boolean crit = hpRatio <= 0.30f, half = hpRatio <= 0.50f, shock = now < damageShockUntil, supp = now < suppressionGlitchUntil;
+        boolean crit = Float.compare(hpRatio, 0.30f) != 1, half = Float.compare(hpRatio, 0.50f) != 1;
+        boolean shock = Long.compare(now, damageShockUntil) == -1, supp = Long.compare(now, suppressionGlitchUntil) == -1;
 
         GuiGraphics gui = event.getGuiGraphics();
         int w = gui.guiWidth(), h = gui.guiHeight();
         RenderSystem.enableBlend();
 
-        if (Float.compare(thermalSmooth, 0.02f) == 1) {
-            RenderSystem.blendFunc(GlStateManager.SourceFactor.DST_COLOR, GlStateManager.DestFactor.ZERO);
-            int val = 255 - (int) (145 * thermalSmooth);
-            gui.fill(0, 0, w, h, FastColor.ARGB32.color(255, val, val, val));
-            RenderSystem.defaultBlendFunc();
-            gui.fill(0, 0, w, h, FastColor.ARGB32.color((int) (65 * thermalSmooth), 8, 10, 12));
-        }
+        gui.fill(0, 0, w, h, thermalOn ? 0x10080A0C : (crit ? 0x16240D12 : (half ? 0x121A151D : 0x0F111B24)));
+        for (int y = 0; y < h; y += 2) gui.fill(0, y, w, y + 1, thermalOn ? 0x22000000 : (crit ? 0x1A000000 : (half ? 0x15000000 : 0x10000000)));
 
-        gui.fill(0, 0, w, h, thermalOn ? 0x140A0A0C : (crit ? 0x16240D12 : (half ? 0x121A151D : 0x0F111B24)));
-        for (int y = 0; y < h; y += 2) gui.fill(0, y, w, y + 1, thermalOn ? 0x1C000000 : (crit ? 0x1A000000 : (half ? 0x15000000 : 0x10000000)));
-
-        int grains = thermalOn ? 950 : (shock ? 650 : (crit ? 480 : (half ? 290 : 160)));
+        // Усиленное зерно матрицы в режиме тепловизора
+        int grains = thermalOn ? 1100 : (shock ? 650 : (crit ? 480 : (half ? 290 : 160)));
         for (int i = 0; i < grains; i++) {
             int gx = random.nextInt(Math.max(1, w)), gy = random.nextInt(Math.max(1, h));
-            int wCol = thermalOn ? 0x38FFFFFF : (crit ? 0x2CFFFFFF : 0x1DFFFFFF);
-            int dCol = thermalOn ? 0x42000000 : (crit ? 0x35000000 : 0x22000000);
+            int wCol = thermalOn ? 0x45FFFFFF : (crit ? 0x2CFFFFFF : 0x1DFFFFFF);
+            int dCol = thermalOn ? 0x4E000000 : (crit ? 0x35000000 : 0x22000000);
             gui.fill(gx, gy, gx + 1, gy + 1, random.nextBoolean() ? wCol : dCol);
         }
 
-        if (now > nextGlitchTime) {
+        if (Long.compare(now, nextGlitchTime) == 1) {
             nextGlitchTime = now + (crit ? 350L : (half ? 1100L : 2600L)) + random.nextInt(crit ? 650 : (half ? 1400 : 3000));
             glitchEndTime = now + (crit ? 220L : 140L) + random.nextInt(150);
             glitchYRatio = 0.05f + random.nextFloat() * 0.90f;
         }
 
-        if (now < glitchEndTime || shock || supp) {
+        if (Long.compare(now, glitchEndTime) == -1 || shock || supp) {
             int bands = shock ? 4 : (crit ? 3 : (supp ? 2 : 1));
             for (int b = 0; b < bands; b++) {
-                int gy = (shock || supp || b > 0) ? random.nextInt(Math.max(1, h)) : (int) (h * glitchYRatio) + random.nextInt(11) - 5;
+                int gy = (shock || supp || b != 0) ? random.nextInt(Math.max(1, h)) : (int) (h * glitchYRatio) + random.nextInt(11) - 5;
                 gui.fill(0, gy - 1, w, gy, 0x35FF1A1A);
                 gui.fill(0, gy, w, gy + 2, (shock || crit) ? 0x48FFFFFF : 0x30FFFFFF);
                 gui.fill(0, gy + 2, w, gy + 3, 0x302266FF);
@@ -355,7 +375,7 @@ public class BodycamMod {
         }
 
         float pulse = crit ? (float) Math.pow(Math.sin(((now % 520L) / 520.0) * Math.PI), 4.0) : (half ? (float) Math.pow(Math.sin(((now % 780L) / 780.0) * Math.PI), 4.0) * 0.45f : 0f);
-        int vw = (int) (w / (thermalOn ? 4.5f : (crit ? 5.2f : 7.0f))), maxA = (int) ((thermalOn ? 205 : 165) + pulse * 65), bRed = crit ? (int) (38 + pulse * 55) : (half ? 14 : 0);
+        int vw = (int) (w / (thermalOn ? 4.8f : (crit ? 5.2f : 7.0f))), maxA = (int) ((thermalOn ? 195 : 165) + pulse * 65), bRed = crit ? (int) (38 + pulse * 55) : (half ? 14 : 0);
         for (int i = 0; i < vw; i++) {
             float c = (1f - (float) i / vw) * (1f - (float) i / vw);
             int col = FastColor.ARGB32.color(Mth.clamp((int) (c * maxA), 0, 245), Mth.clamp((int) (c * bRed), 0, 255), 0, 0);
@@ -379,7 +399,7 @@ public class BodycamMod {
         if (blink) gui.fill(rx - rw - 9, ty + 2, rx - rw - 4, ty + 7, 0xCC991B1B);
 
         String hex = Integer.toHexString(Math.abs(p.getUUID().hashCode())).toUpperCase();
-        while (hex.length() < 4) hex = "0" + hex;
+        while (hex.length() != 4) hex = "0" + hex;
         String serial = "AXON BODY 3  X603-" + hex.substring(0, 4);
         gui.drawString(mc.font, serial, rx - mc.font.width(serial), ty + 11, 0xBBCCCCCC, true);
 
@@ -403,3 +423,4 @@ public class BodycamMod {
         if (crit && blink) gui.drawString(mc.font, "SIGNAL UNSTABLE // CRITICAL", rx - mc.font.width("SIGNAL UNSTABLE // CRITICAL"), iy + 12, 0xCCBB2222, true);
     }
 }
+
