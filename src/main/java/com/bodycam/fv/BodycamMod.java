@@ -308,7 +308,9 @@ public class BodycamMod {
                 distFade = (float) Math.pow(distFade, 0.75);
 
                 // Плавный профиль прожектора: чёткий круглый край (smoothstep) + яркое горячее ядро в центре
-                float edgeSoftness = 1.0f - Mth.smoothstep(r, 0.72f, 1.0f);
+                float t = Mth.clamp((r - 0.72f) / 0.28f, 0.0f, 1.0f);
+float edgeSoftness = 1.0f - (t * t * (3.0f - 2.0f * t));
+
                 float hotspot = (float) Math.exp(-3.8f * r * r) * 0.46f;
                 float spill = edgeSoftness * 0.28f;
 
