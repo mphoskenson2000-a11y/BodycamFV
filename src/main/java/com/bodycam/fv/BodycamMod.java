@@ -1,9 +1,7 @@
 package com.bodycam.fv;
 
-import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
-import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.PostChain;
@@ -40,10 +38,6 @@ public class BodycamMod {
     private static final ResourceLocation FISHEYE_SHADER = ResourceLocation.fromNamespaceAndPath(MOD_ID, "shaders/post/fisheye.json");
     private final Random random = new Random();
 
-    public static final KeyMapping FLASHLIGHT_KEY = new KeyMapping(
-            "key.bodycam.flashlight", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F, "key.categories.misc"
-    );
-
     private PostChain fisheyeChain = null;
     private int lastScreenW = -1, lastScreenH = -1, lastSelectedSlot = -1;
     private boolean shaderFailed = false, hotbarInitialized = false;
@@ -60,7 +54,6 @@ public class BodycamMod {
 
     public BodycamMod(IEventBus modEventBus) {
         this.irisInstalled = ModList.get().isLoaded("iris") || ModList.get().isLoaded("oculus");
-        modEventBus.addListener((RegisterKeyMappingsEvent e) -> e.register(FLASHLIGHT_KEY));
         NeoForge.EVENT_BUS.register(this);
     }
 
@@ -91,8 +84,6 @@ public class BodycamMod {
         Player p = mc.player;
         if (p == null) { hotbarInitialized = false; seenProjectiles.clear(); return; }
         if (p.getMainArm() != HumanoidArm.RIGHT) p.setMainArm(HumanoidArm.RIGHT);
-
-        while (FLASHLIGHT_KEY.consumeClick()) FlashlightSystem.toggle(p);
 
         if (mc.level != null) {
             for (Projectile proj : mc.level.getEntitiesOfClass(Projectile.class, p.getBoundingBox().inflate(3.5))) {
@@ -143,9 +134,6 @@ public class BodycamMod {
     @SubscribeEvent
     public void onMouseScroll(InputEvent.MouseScrollingEvent e) { lastHudInteractTime = System.currentTimeMillis(); }
 
-    @SubscribeEvent
-    public void onRenderLevelStage(RenderLevelStageEvent event) { FlashlightSystem.renderWorldBeam(event, smoothWalkBob); }
-
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onRenderGuiPre(RenderGuiEvent.Pre event) {
         if (shaderFailed || irisInstalled) return;
@@ -191,7 +179,6 @@ public class BodycamMod {
         double spd = Math.hypot(p.getX() - p.xo, p.getZ() - p.zo);
         smoothWalkBob = Mth.lerp(0.15f, smoothWalkBob, (p.onGround() && spd > 0.015) ? (float) Mth.clamp(spd * 4.5, 0.0, 1.15) : 0f);
         float walkTime = (p.tickCount + pt) * (p.isSprinting() ? 0.54f : 0.38f);
-        FlashlightSystem.updatePhysics(smoothYaw, smoothPitch, walkTime);
 
         float bTime = (p.tickCount + pt) * (crit ? 0.16f : (half ? 0.105f : 0.065f));
         float bAmp = crit ? 0.45f : (half ? 0.28f : 0.16f);
@@ -249,8 +236,6 @@ public class BodycamMod {
         GuiGraphics gui = event.getGuiGraphics();
         int w = gui.guiWidth(), h = gui.guiHeight();
         RenderSystem.enableBlend();
-
-        FlashlightSystem.renderHudAtmosphere(gui, mc, p, w, h);
 
         gui.fill(0, 0, w, h, crit ? 0x16240D12 : (half ? 0x121A151D : 0x0F111B24));
         for (int y = 0; y < h; y += 2) gui.fill(0, y, w, y + 1, crit ? 0x1A000000 : (half ? 0x15000000 : 0x10000000));
@@ -326,7 +311,6 @@ public class BodycamMod {
         gui.fill(mx + 1, iy + 3, mx + 6, iy + 5, 0x66FFFFFF);
         gui.fill(mx + 3, iy + 5, mx + 4, iy + 7, 0x99FFFFFF);
 
-        if (FlashlightSystem.isOn) gui.drawString(mc.font, "[LED ON]", mx - mc.font.width("[LED ON]") - 6, iy - 1, 0xCCE8F4FF, true);
         if (crit && blink) gui.drawString(mc.font, "SIGNAL UNSTABLE // CRITICAL", rx - mc.font.width("SIGNAL UNSTABLE // CRITICAL"), iy + 12, 0xCCBB2222, true);
     }
 }
