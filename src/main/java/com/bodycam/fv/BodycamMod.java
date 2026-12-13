@@ -73,6 +73,7 @@ public class BodycamMod {
     private final IntOpenHashSet seenProjectiles = new IntOpenHashSet();
     private final Item[] lastHotbarItems = new Item[9];
     private final int[] lastHotbarCounts = new int[9];
+
     public BodycamMod(IEventBus modEventBus) {
         modEventBus.addListener((RegisterKeyMappingsEvent e) -> e.register(THERMAL_KEY));
         NeoForge.EVENT_BUS.register(this);
@@ -310,6 +311,7 @@ public class BodycamMod {
             if (fisheyeChain != null) { fisheyeChain.close(); fisheyeChain = null; }
         }
     }
+
     @SubscribeEvent
     public void onComputeCamera(ViewportEvent.ComputeCameraAngles event) {
         Minecraft mc = Minecraft.getInstance();
@@ -346,21 +348,33 @@ public class BodycamMod {
     public void onRenderHand(RenderHandEvent event) {
         Minecraft mc = Minecraft.getInstance();
         Player p = mc.player;
-        if (p == null || isHoldingTaczGun(p) || isAiming(mc, p)) { lagYaw = 0f; lagPitch = 0f; return; }
+        if (p == null) return;
+
+        if (event.getItemStack().isEmpty()) {
+            event.setCanceled(true);
+            lagYaw = 0f;
+            lagPitch = 0f;
+            return;
+        }
+
+        if (isHoldingTaczGun(p) || isAiming(mc, p)) {
+            lagYaw = 0f;
+            lagPitch = 0f;
+            return;
+        }
 
         float pt = event.getPartialTick(), yaw = p.getViewYRot(pt), pitch = p.getViewXRot(pt);
         lagYaw = Mth.lerp(0.14f, lagYaw, Mth.clamp(Mth.wrapDegrees(yaw - prevHandYaw) * 0.5f, -8f, 8f));
         lagPitch = Mth.lerp(0.14f, lagPitch, Mth.clamp((pitch - prevHandPitch) * 0.5f, -6f, 6f));
-        prevHandYaw = yaw; prevHandPitch = pitch;
+        prevHandYaw = yaw;
+        prevHandPitch = pitch;
 
         double spd = Math.hypot(p.getX() - p.xo, p.getZ() - p.zo);
         float t = (p.tickCount + pt) * 0.32f;
         float swayX = -Mth.cos(t) * (0.005f + (float) spd * 0.08f) - lagYaw * 0.0025f;
         float swayY = -Math.abs(Mth.sin(t)) * (0.004f + (float) spd * 0.06f) + lagPitch * 0.0025f;
 
-        event.getPoseStack().translate(0.16f + swayX, -0.14f + swayY, -0.05f);
-        event.getPoseStack().mulPose(Axis.YP.rotationDegrees(28.0f));
-        event.getPoseStack().mulPose(Axis.XP.rotationDegrees(-10.0f));
+        event.getPoseStack().translate(0.10f + swayX, -0.10f + swayY, -0.03f);
     }
 
     private boolean isHud(ResourceLocation n) {
