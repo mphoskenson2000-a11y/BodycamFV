@@ -1,14 +1,17 @@
 package com.bodycam.fv;
 
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
+import net.minecraft.client.Camera;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.PostChain;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
@@ -26,6 +29,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LightBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
@@ -57,11 +61,11 @@ public class BodycamMod {
 
     private boolean flashlightOn = false;
     private float flashlightSmooth = 0f;
-    private float beamOffsetX = 0f;
-    private float beamOffsetY = 0f;
+    private float beamLagYaw = 0f;
+    private float beamLagPitch = 0f;
 
-    // Позиции временных 3D-блоков света в конусе луча фонарика (реально освещают мир в темноте!)
-    private final Map<BlockPos, BlockState> virtualLights = new HashMap<>();
+    private BlockPos currentSpotLightPos = null;
+    private BlockState currentSpotLightOldState = null;
 
     private PostChain fisheyeChain = null;
     private int lastScreenW = -1;
@@ -134,66 +138,40 @@ public class BodycamMod {
         return "AXON BODY 3  X603-" + hex.substring(0, 4);
     }
 
-    // Очистка временных 3D-точек освещения луча фонарика
-    private void clearVirtualLights(Minecraft mc) {
-        if (virtualLights.isEmpty() || mc.level == null) {
-            virtualLights.clear();
-            return;
-        }
-        for (Map.Entry<BlockPos, BlockState> entry : virtualLights.entrySet()) {
-            BlockPos pos = entry.getKey();
-            if (mc.level.getBlockState(pos).is(Blocks.LIGHT)) {
-                mc.level.setBlock(pos, entry.getValue(), 2);
+    private void clearSpotLight(Minecraft mc) {
+        if (currentSpotLightPos != null && mc.level != null) {
+            if (mc.level.getBlockState(currentSpotLightPos).is(Blocks.LIGHT)) {
+                mc.level.setBlock(currentSpotLightPos, currentSpotLightOldState != null ? currentSpotLightOldState : Blocks.AIR.defaultBlockState(), 2);
             }
         }
-        virtualLights.clear();
+        currentSpotLightPos = null;
+        currentSpotLightOldState = null;
     }
 
-    // Реальное 3D-освещение в конусе взгляда: проявляет текстуры блоков, стен и врагов в полной темноте
-    private void updateFlashlight3DBeam(Minecraft mc, Player player) {
+    private void updateFocusedSpotLight(Minecraft mc, Player player) {
         if (mc.level == null || player == null || !flashlightOn) {
-            clearVirtualLights(mc);
+            clearSpotLight(mc);
             return;
         }
 
         Vec3 eye = player.getEyePosition();
-        Vec3 look = player.getLookAngle().normalize();
+        Vec3 dir = Vec3.directionFromRotation(player.getXRot() + beamLagPitch, player.getYHeadRot() + beamLagYaw).normalize();
+        HitResult hit = mc.level.clip(new ClipContext(eye, eye.add(dir.scale(28.0)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
 
-        Set<BlockPos> desiredPositions = new HashSet<>();
-        double[] distances = {2.5, 6.0, 11.0, 16.5, 22.0};
-
-        for (double dist : distances) {
-            Vec3 target = eye.add(look.scale(dist));
-            HitResult hit = mc.level.clip(new ClipContext(eye, target, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
-            Vec3 point = (hit.getType() == HitResult.Type.MISS) ? target : hit.getLocation().subtract(look.scale(0.65));
-            BlockPos bp = BlockPos.containing(point);
-            if (mc.level.getBlockState(bp).isAir() || mc.level.getBlockState(bp).is(Blocks.LIGHT)) {
-                desiredPositions.add(bp);
-            }
-            if (hit.getType() != HitResult.Type.MISS) break;
+        if (hit.getType() != HitResult.Type.BLOCK) {
+            clearSpotLight(mc);
+            return;
         }
 
-        // Убираем старые точки, вышедшие из луча
-        Iterator<Map.Entry<BlockPos, BlockState>> it = virtualLights.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<BlockPos, BlockState> entry = it.next();
-            if (!desiredPositions.contains(entry.getKey())) {
-                if (mc.level.getBlockState(entry.getKey()).is(Blocks.LIGHT)) {
-                    mc.level.setBlock(entry.getKey(), entry.getValue(), 2);
-                }
-                it.remove();
-            }
-        }
+        BlockPos targetPos = BlockPos.containing(hit.getLocation().subtract(dir.scale(0.45)));
+        if (targetPos.equals(currentSpotLightPos)) return;
 
-        // Ставим яркие невидимые точки света (уровень 15) вдоль луча прожектора
-        for (BlockPos pos : desiredPositions) {
-            if (!virtualLights.containsKey(pos)) {
-                BlockState oldState = mc.level.getBlockState(pos);
-                if (oldState.isAir()) {
-                    virtualLights.put(pos, oldState);
-                    mc.level.setBlock(pos, Blocks.LIGHT.defaultBlockState().setValue(LightBlock.LEVEL, 15), 2);
-                }
-            }
+        clearSpotLight(mc);
+        BlockState old = mc.level.getBlockState(targetPos);
+        if (old.isAir()) {
+            currentSpotLightPos = targetPos;
+            currentSpotLightOldState = old;
+            mc.level.setBlock(targetPos, Blocks.LIGHT.defaultBlockState().setValue(LightBlock.LEVEL, 14), 2);
         }
     }
 
@@ -210,7 +188,7 @@ public class BodycamMod {
         if (player == null) {
             hotbarInitialized = false;
             seenProjectiles.clear();
-            virtualLights.clear();
+            currentSpotLightPos = null;
             return;
         }
 
@@ -222,11 +200,11 @@ public class BodycamMod {
             flashlightOn = !flashlightOn;
             player.playSound(SoundEvents.UI_BUTTON_CLICK.value(), 0.45f, flashlightOn ? 1.55f : 1.15f);
             if (!flashlightOn) {
-                clearVirtualLights(mc);
+                clearSpotLight(mc);
             }
         }
 
-        updateFlashlight3DBeam(mc, player);
+        updateFocusedSpotLight(mc, player);
 
         if (mc.level != null) {
             AABB nearBox = player.getBoundingBox().inflate(3.5);
@@ -298,6 +276,130 @@ public class BodycamMod {
     public void onMouseScroll(InputEvent.MouseScrollingEvent event) {
         lastHudInteractTime = System.currentTimeMillis();
     }
+    @SubscribeEvent
+    public void onRenderLevelStage(RenderLevelStageEvent event) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) return;
+        if (flashlightSmooth <= 0.02f) return;
+
+        Minecraft mc = Minecraft.getInstance();
+        Player player = mc.player;
+        if (player == null || mc.level == null) return;
+
+        float pt = event.getPartialTick().getGameTimeDeltaPartialTick(true);
+        Camera cam = event.getCamera();
+        Vec3 camPos = cam.getPosition();
+
+        float yaw = player.getViewYRot(pt) + beamLagYaw;
+        float pitch = player.getViewXRot(pt) + beamLagPitch;
+        Vec3 centerDir = Vec3.directionFromRotation(pitch, yaw).normalize();
+
+        Vec3 worldUp = new Vec3(0, 1, 0);
+        Vec3 right = centerDir.cross(worldUp);
+        if (right.lengthSqr() < 1.0E-4) right = new Vec3(1, 0, 0);
+        else right = right.normalize();
+        Vec3 up = right.cross(centerDir).normalize();
+
+        Vec3 origin = player.getEyePosition(pt).add(right.scale(0.12)).add(up.scale(-0.14));
+
+        int grid = 15;
+        float maxAngleRad = (float) Math.toRadians(14.5);
+
+        Vec3[][] hitPoints = new Vec3[grid][grid];
+        float[][] hitStrength = new float[grid][grid];
+
+        for (int ix = 0; ix < grid; ix++) {
+            float nx = (ix / (float) (grid - 1)) * 2.0f - 1.0f;
+            for (int iy = 0; iy < grid; iy++) {
+                float ny = (iy / (float) (grid - 1)) * 2.0f - 1.0f;
+                float r = (float) Math.sqrt(nx * nx + ny * ny);
+
+                if (r > 1.02f) {
+                    hitStrength[ix][iy] = 0f;
+                    continue;
+                }
+
+                float angX = nx * maxAngleRad;
+                float angY = ny * maxAngleRad;
+                Vec3 rayDir = centerDir
+                        .add(right.scale(Math.tan(angX)))
+                        .add(up.scale(Math.tan(angY)))
+                        .normalize();
+
+                double maxDist = 28.0;
+                HitResult hit = mc.level.clip(new ClipContext(origin, origin.add(rayDir.scale(maxDist)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+                if (hit.getType() != HitResult.Type.BLOCK) {
+                    hitStrength[ix][iy] = 0f;
+                    continue;
+                }
+
+                BlockHitResult blockHit = (BlockHitResult) hit;
+                Direction face = blockHit.getDirection();
+                Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
+
+                hitPoints[ix][iy] = hit.getLocation().add(normal.scale(0.015));
+
+                double dist = origin.distanceTo(hit.getLocation());
+                float distFade = Mth.clamp(1.0f - (float) (dist / maxDist), 0.0f, 1.0f);
+
+                float radialMask = Mth.clamp(1.0f - r, 0.0f, 1.0f);
+                float core = (float) Math.pow(radialMask, 1.45) * 0.42f;
+                float halo = (float) Math.pow(radialMask, 0.65) * 0.20f;
+
+                hitStrength[ix][iy] = (core + halo) * distFade * flashlightSmooth;
+            }
+        }
+
+        PoseStack pose = event.getPoseStack();
+        pose.pushPose();
+        pose.translate(-camPos.x, -camPos.y, -camPos.z);
+
+        RenderSystem.enableBlend();
+        RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
+        RenderSystem.enableDepthTest();
+        RenderSystem.depthMask(false);
+        RenderSystem.disableCull();
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
+
+        Matrix4f mat = pose.last().pose();
+        BufferBuilder buf = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
+        boolean hasVertices = false;
+
+        for (int ix = 0; ix < grid - 1; ix++) {
+            for (int iy = 0; iy < grid - 1; iy++) {
+                Vec3 p00 = hitPoints[ix][iy];
+                Vec3 p10 = hitPoints[ix + 1][iy];
+                Vec3 p01 = hitPoints[ix][iy + 1];
+                Vec3 p11 = hitPoints[ix + 1][iy + 1];
+
+                float a00 = hitStrength[ix][iy];
+                float a10 = hitStrength[ix + 1][iy];
+                float a01 = hitStrength[ix][iy + 1];
+                float a11 = hitStrength[ix + 1][iy + 1];
+
+                if (p00 == null || p10 == null || p01 == null || p11 == null) continue;
+                if (a00 <= 0.002f && a10 <= 0.002f && a01 <= 0.002f && a11 <= 0.002f) continue;
+                if (p00.distanceToSqr(p11) > 2.2) continue;
+
+                buf.addVertex(mat, (float) p00.x, (float) p00.y, (float) p00.z).setColor(0.88f, 0.95f, 1.0f, a00);
+                buf.addVertex(mat, (float) p10.x, (float) p10.y, (float) p10.z).setColor(0.88f, 0.95f, 1.0f, a10);
+                buf.addVertex(mat, (float) p11.x, (float) p11.y, (float) p11.z).setColor(0.88f, 0.95f, 1.0f, a11);
+
+                buf.addVertex(mat, (float) p00.x, (float) p00.y, (float) p00.z).setColor(0.88f, 0.95f, 1.0f, a00);
+                buf.addVertex(mat, (float) p11.x, (float) p11.y, (float) p11.z).setColor(0.88f, 0.95f, 1.0f, a11);
+                buf.addVertex(mat, (float) p01.x, (float) p01.y, (float) p01.z).setColor(0.88f, 0.95f, 1.0f, a01);
+                hasVertices = true;
+            }
+        }
+
+        if (hasVertices) {
+            BufferUploader.drawWithShader(buf.buildOrThrow());
+        }
+
+        RenderSystem.enableCull();
+        RenderSystem.depthMask(true);
+        RenderSystem.defaultBlendFunc();
+        pose.popPose();
+    }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onRenderGuiPre(RenderGuiEvent.Pre event) {
@@ -364,8 +466,8 @@ public class BodycamMod {
         smoothYaw = Mth.lerp(0.14f, smoothYaw, Mth.clamp(deltaYaw * 0.35f, -5.0f, 5.0f));
         smoothPitch = Mth.lerp(0.14f, smoothPitch, Mth.clamp(deltaPitch * 0.35f, -4.0f, 4.0f));
 
-        beamOffsetX = Mth.lerp(0.15f, beamOffsetX, -smoothYaw * 6.5f);
-        beamOffsetY = Mth.lerp(0.15f, beamOffsetY, -smoothPitch * 6.5f);
+        beamLagYaw = Mth.lerp(0.16f, beamLagYaw, -smoothYaw * 1.4f);
+        beamLagPitch = Mth.lerp(0.16f, beamLagPitch, -smoothPitch * 1.4f);
 
         float targetRoll = ((-player.xxa * 1.9f) + (smoothYaw * 0.45f)) * aimDampen;
         smoothRoll = Mth.lerp(0.10f, smoothRoll, Mth.clamp(targetRoll, -4.2f, 4.2f));
@@ -475,31 +577,6 @@ public class BodycamMod {
             event.getGuiGraphics().pose().popPose();
         }
     }
-
-    // Идеально круглый световой конус прожектора через треугольный веер OpenGL (без единого квадрата!)
-    private void drawSmoothCircularBeam(GuiGraphics gui, float cx, float cy, float radius, float alphaCenter) {
-        if (alphaCenter <= 0.005f) return;
-
-        Matrix4f matrix = gui.pose().last().pose();
-        RenderSystem.enableBlend();
-        RenderSystem.defaultBlendFunc();
-        RenderSystem.setShader(GameRenderer::getPositionColorShader);
-
-        BufferBuilder buffer = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_FAN, DefaultVertexFormat.POSITION_COLOR);
-        // Центр круглого пятна — яркий холодный свет прожектора
-        buffer.addVertex(matrix, cx, cy, 0f).setColor(0.90f, 0.96f, 1.0f, alphaCenter);
-
-        int segments = 64;
-        for (int i = 0; i <= segments; i++) {
-            double angle = (Math.PI * 2.0 * i) / segments;
-            float px = cx + (float) Math.cos(angle) * radius;
-            float py = cy + (float) Math.sin(angle) * radius;
-            // Края круга растворяются в ноль
-            buffer.addVertex(matrix, px, py, 0f).setColor(0.85f, 0.94f, 1.0f, 0f);
-        }
-
-        BufferUploader.drawWithShader(buffer.buildOrThrow());
-    }
     @SubscribeEvent
     public void onRenderGuiPost(RenderGuiEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
@@ -525,27 +602,14 @@ public class BodycamMod {
 
         RenderSystem.enableBlend();
 
-        // 0. Идеально круглый световой конус хоррор-фонарика (двойной круг: широкая засветка + горячее ядро)
-        if (flashlightSmooth > 0.02f) {
-            float beamCx = w * 0.5f + beamOffsetX;
-            float beamCy = h * 0.52f + beamOffsetY;
-            float baseRadius = Math.min(w, h) * 0.46f;
-
-            drawSmoothCircularBeam(gui, beamCx, beamCy, baseRadius, 0.14f * flashlightSmooth);
-            drawSmoothCircularBeam(gui, beamCx, beamCy, baseRadius * 0.48f, 0.16f * flashlightSmooth);
-        }
-
-        // 1. Пленочный оттенок
         int tintColor = criticalHp ? 0x16240D12 : (halfHp ? 0x121A151D : 0x0F111B24);
         gui.fill(0, 0, w, h, tintColor);
 
-        // 2. Сканлайны VHS
         int scanAlpha = criticalHp ? 0x1A000000 : (halfHp ? 0x15000000 : 0x10000000);
         for (int y = 0; y < h; y += 2) {
             gui.fill(0, y, w, y + 1, scanAlpha);
         }
 
-        // 3. Зерно матрицы
         int grainCount = inDamageShock ? 650 : (criticalHp ? 480 : (halfHp ? 290 : 160));
         int whiteGrain = criticalHp ? 0x2CFFFFFF : 0x1DFFFFFF;
         int darkGrain = criticalHp ? 0x35000000 : 0x22000000;
@@ -555,7 +619,6 @@ public class BodycamMod {
             gui.fill(gx, gy, gx + 1, gy + 1, random.nextBoolean() ? whiteGrain : darkGrain);
         }
 
-        // 4. VHS-помехи
         long minDelay = criticalHp ? 350L : (halfHp ? 1100L : 2600L);
         int randDelay = criticalHp ? 650 : (halfHp ? 1400 : 3000);
 
@@ -587,7 +650,6 @@ public class BodycamMod {
             }
         }
 
-        // 5. Виньетка с сердцебиением при ранении
         float heartbeatPulse = 0f;
         if (criticalHp) {
             double beat = (now % 520L) / 520.0;
@@ -623,7 +685,6 @@ public class BodycamMod {
             }
         }
 
-        // 6. Телеметрия камеры
         int rightX = w - 12, topY = 12;
         boolean blink = (now / (criticalHp ? 350 : 700)) % 2 == 0;
         String recText = "REC";
