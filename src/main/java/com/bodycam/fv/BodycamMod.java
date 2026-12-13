@@ -413,12 +413,12 @@ public class BodycamMod {
 
         int segments = 96;
 
-        float darkEdgeAlpha = Mth.clamp(0.58f * intensity * darknessMult, 0.0f, 0.68f);
+        float darkEdgeAlpha = Mth.clamp(0.42f * intensity * darknessMult, 0.0f, 0.50f);
         if (darkEdgeAlpha > 0.01f) {
             RenderSystem.defaultBlendFunc();
             float outerScreen = (float) Math.hypot(screenW, screenH);
-            float innerShadowStart = maxRadius * 0.72f;
-            float innerShadowEnd = maxRadius * 1.45f;
+            float innerShadowStart = maxRadius * 0.80f;
+            float innerShadowEnd = maxRadius * 1.55f;
 
             BufferBuilder bufTrans = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_STRIP, DefaultVertexFormat.POSITION_COLOR);
             for (int s = 0; s <= segments; s++) {
@@ -437,7 +437,7 @@ public class BodycamMod {
                 float cos = (float) Math.cos(ang);
                 float sin = (float) Math.sin(ang);
 
-                bufOuter.addVertex(matrix, cx + cos * outerScreen, cy + sin * outerScreen, 0f).setColor(0.01f, 0.01f, 0.02f, darkEdgeAlpha * 1.15f);
+                bufOuter.addVertex(matrix, cx + cos * outerScreen, cy + sin * outerScreen, 0f).setColor(0.01f, 0.01f, 0.02f, darkEdgeAlpha * 1.1f);
                 bufOuter.addVertex(matrix, cx + cos * innerShadowEnd, cy + sin * innerShadowEnd, 0f).setColor(0.02f, 0.02f, 0.03f, darkEdgeAlpha);
             }
             BufferUploader.drawWithShader(bufOuter.buildOrThrow());
@@ -445,16 +445,16 @@ public class BodycamMod {
 
         RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
 
-        int haloRings = 10;
+        int haloRings = 12;
         for (int rIdx = haloRings; rIdx >= 1; rIdx--) {
             float tOuter = (float) rIdx / haloRings;
             float tInner = (float) (rIdx - 1) / haloRings;
 
-            float falloffOuter = (float) Math.pow(1.0f - tOuter, 1.35f);
-            float falloffInner = (float) Math.pow(1.0f - tInner, 1.35f);
+            float falloffOuter = (float) Math.pow(1.0f - tOuter, 1.15f);
+            float falloffInner = (float) Math.pow(1.0f - tInner, 1.15f);
 
-            float aOuter = falloffOuter * 0.24f * intensity;
-            float aInner = falloffInner * 0.24f * intensity;
+            float aOuter = falloffOuter * 0.42f * intensity;
+            float aInner = falloffInner * 0.42f * intensity;
 
             float radOuter = maxRadius * tOuter;
             float radInner = maxRadius * tInner;
@@ -465,19 +465,19 @@ public class BodycamMod {
                 float cos = (float) Math.cos(ang);
                 float sin = (float) Math.sin(ang);
 
-                buf.addVertex(matrix, cx + cos * radOuter, cy + sin * radOuter, 0f).setColor(0.96f, 0.93f, 0.88f, aOuter);
-                buf.addVertex(matrix, cx + cos * radInner, cy + sin * radInner, 0f).setColor(1.0f, 0.97f, 0.92f, aInner);
+                buf.addVertex(matrix, cx + cos * radOuter, cy + sin * radOuter, 0f).setColor(0.97f, 0.95f, 0.91f, aOuter);
+                buf.addVertex(matrix, cx + cos * radInner, cy + sin * radInner, 0f).setColor(1.0f, 0.99f, 0.96f, aInner);
             }
             BufferUploader.drawWithShader(buf.buildOrThrow());
         }
 
-        float hotRadius = maxRadius * 0.56f;
+        float hotRadius = maxRadius * 0.62f;
         BufferBuilder bufHot = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_FAN, DefaultVertexFormat.POSITION_COLOR);
-        bufHot.addVertex(matrix, cx, cy, 0f).setColor(1.0f, 0.98f, 0.94f, 0.22f * intensity);
+        bufHot.addVertex(matrix, cx, cy, 0f).setColor(1.0f, 0.99f, 0.96f, 0.38f * intensity);
         for (int s = 0; s <= segments; s++) {
             double ang = (Math.PI * 2.0 * s) / segments;
             bufHot.addVertex(matrix, cx + (float) Math.cos(ang) * hotRadius, cy + (float) Math.sin(ang) * hotRadius, 0f)
-                  .setColor(1.0f, 0.97f, 0.92f, 0.0f);
+                  .setColor(1.0f, 0.98f, 0.94f, 0.0f);
         }
         BufferUploader.drawWithShader(bufHot.buildOrThrow());
 
@@ -511,7 +511,7 @@ public class BodycamMod {
         if (flashlightSmooth > 0.01f && mc.level != null) {
             Vec3 eye = player.getEyePosition();
             Vec3 look = player.getLookAngle();
-            double maxRange = 28.0;
+            double maxRange = 36.0;
             HitResult hit = mc.level.clip(new ClipContext(eye, eye.add(look.scale(maxRange)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
 
             boolean hitSomething = hit.getType() != HitResult.Type.MISS;
@@ -522,13 +522,13 @@ public class BodycamMod {
             int skyLight = mc.level.getBrightness(LightLayer.SKY, targetBlock);
             float effectiveSky = skyLight * (1.0f - mc.level.getSkyDarken() / 11.0f);
             float ambientLight = Math.max(blockLight, effectiveSky) / 15.0f;
-            float darknessMult = Mth.clamp(1.25f - ambientLight * 0.95f, 0.15f, 1.25f);
+            float darknessMult = Mth.clamp(1.35f - ambientLight * 0.90f, 0.25f, 1.35f);
 
             float nearFactor = Mth.clamp(1.0f - (float) (dist / maxRange), 0.0f, 1.0f);
-            float targetRadiusNorm = Mth.lerp(nearFactor * nearFactor, 0.24f, 0.46f);
+            float targetRadiusNorm = Mth.lerp(nearFactor * nearFactor, 0.28f, 0.52f);
             float targetIntensity = hitSomething
-                    ? (0.55f + nearFactor * 0.45f) * darknessMult
-                    : (0.15f * darknessMult);
+                    ? (0.85f + nearFactor * 0.55f) * darknessMult
+                    : (0.25f * darknessMult);
 
             smoothBeamRadius = Mth.lerp(0.18f, smoothBeamRadius, targetRadiusNorm);
             smoothBeamIntensity = Mth.lerp(0.18f, smoothBeamIntensity, targetIntensity * flashlightSmooth);
