@@ -73,6 +73,7 @@ public class BodycamMod {
     private final IntOpenHashSet seenProjectiles = new IntOpenHashSet();
     private final Item[] lastHotbarItems = new Item[9];
     private final int[] lastHotbarCounts = new int[9];
+
     public BodycamMod(IEventBus modEventBus) {
         modEventBus.addListener((RegisterKeyMappingsEvent e) -> e.register(THERMAL_KEY));
         NeoForge.EVENT_BUS.register(this);
@@ -170,6 +171,7 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onMouseScroll(InputEvent.MouseScrollingEvent e) { lastHudInteractTime = System.currentTimeMillis(); }
+
     @SubscribeEvent
     @SuppressWarnings({"rawtypes", "unchecked"})
     public void onRenderLivingPost(RenderLivingEvent.Post event) {
@@ -270,6 +272,7 @@ public class BodycamMod {
             if (fisheyeChain != null) { fisheyeChain.close(); fisheyeChain = null; }
         }
     }
+
     @SubscribeEvent
     public void onComputeCamera(ViewportEvent.ComputeCameraAngles event) {
         Minecraft mc = Minecraft.getInstance();
@@ -315,7 +318,12 @@ public class BodycamMod {
 
         double spd = Math.hypot(p.getX() - p.xo, p.getZ() - p.zo);
         float t = (p.tickCount + pt) * 0.32f;
-        event.getPoseStack().translate(-Mth.cos(t) * (0.005f + (float) spd * 0.08f) - lagYaw * 0.0025f, -Math.abs(Mth.sin(t)) * (0.004f + (float) spd * 0.06f) + lagPitch * 0.0025f, 0f);
+        float swayX = -Mth.cos(t) * (0.005f + (float) spd * 0.08f) - lagYaw * 0.0025f;
+        float swayY = -Math.abs(Mth.sin(t)) * (0.004f + (float) spd * 0.06f) + lagPitch * 0.0025f;
+
+        event.getPoseStack().translate(0.16f + swayX, -0.14f + swayY, -0.05f);
+        event.getPoseStack().mulPose(Axis.YP.rotationDegrees(12.0f));
+        event.getPoseStack().mulPose(Axis.ZP.rotationDegrees(8.0f));
     }
 
     private boolean isHud(ResourceLocation n) {
