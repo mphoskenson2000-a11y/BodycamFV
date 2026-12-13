@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.math.Axis;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -32,7 +33,6 @@ import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.*;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
@@ -61,9 +61,9 @@ public class BodycamMod {
     private float thermalSmooth = 0f;
 
     private PostChain fisheyeChain = null;
+    private Field cachedPassesField = null;
     private int lastScreenW = -1, lastScreenH = -1, lastSelectedSlot = -1;
     private boolean shaderFailed = false, hotbarInitialized = false;
-    private final boolean irisInstalled;
 
     private float smoothYaw = 0f, smoothPitch = 0f, lastYaw = 0f, lastPitch = 0f, smoothRoll = 0f, smoothWalkBob = 0f;
     private float lagYaw = 0f, lagPitch = 0f, prevHandYaw = 0f, prevHandPitch = 0f;
@@ -73,9 +73,7 @@ public class BodycamMod {
     private final IntOpenHashSet seenProjectiles = new IntOpenHashSet();
     private final Item[] lastHotbarItems = new Item[9];
     private final int[] lastHotbarCounts = new int[9];
-
     public BodycamMod(IEventBus modEventBus) {
-        this.irisInstalled = ModList.get().isLoaded("iris") || ModList.get().isLoaded("oculus");
         modEventBus.addListener((RegisterKeyMappingsEvent e) -> e.register(THERMAL_KEY));
         NeoForge.EVENT_BUS.register(this);
     }
@@ -101,7 +99,7 @@ public class BodycamMod {
         CustomData cd = s.get(DataComponents.CUSTOM_DATA);
         if (cd == null) return false;
         CompoundTag t = cd.copyTag();
-        return t.contains("GunCurrentAmmoCount") && t.getInt("GunCurrentAmmoCount") <= 0 && !t.getBoolean("HasBulletInBarrel");
+        return t.contains("GunCurrentAmmoCount") && t.getInt("GunCurrentAmmoCount") == 0 && !t.getBoolean("HasBulletInBarrel");
     }
 
     private boolean isAiming(Minecraft mc, Player p) {
@@ -131,11 +129,11 @@ public class BodycamMod {
                     damageJoltRoll += (random.nextBoolean() ? 1f : -1f) * 1.8f;
                 }
             }
-            if (seenProjectiles.size() > 200) seenProjectiles.clear();
+            if (Double.compare(seenProjectiles.size(), 200) == 1) seenProjectiles.clear();
         }
 
         float hp = p.getHealth();
-        if (lastKnownHealth > 0f && hp < lastKnownHealth - 0.05f) {
+        if (Float.compare(lastKnownHealth, 0f) == 1 && Float.compare(hp, lastKnownHealth - 0.05f) == -1) {
             float mult = Mth.clamp((lastKnownHealth - hp) / 6.0f, 0.5f, 1.8f);
             damageShockUntil = System.currentTimeMillis() + 450L;
             damageJoltRoll = (random.nextBoolean() ? 1f : -1f) * (6.5f * mult);
@@ -151,9 +149,9 @@ public class BodycamMod {
         }
         if (mc.screen != null) lastHudInteractTime = System.currentTimeMillis();
 
-        for (int i = 0; i < 9; i++) {
+        for (int i = 0; i != 9; i++) {
             ItemStack st = p.getInventory().getItem(i);
-            if (hotbarInitialized && !st.isEmpty() && (st.getItem() != lastHotbarItems[i] || st.getCount() > lastHotbarCounts[i])) {
+            if (hotbarInitialized && !st.isEmpty() && (st.getItem() != lastHotbarItems[i] || st.getCount() != lastHotbarCounts[i])) {
                 lastHudInteractTime = System.currentTimeMillis();
             }
             lastHotbarItems[i] = st.getItem();
@@ -172,8 +170,6 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onMouseScroll(InputEvent.MouseScrollingEvent e) { lastHudInteractTime = System.currentTimeMillis(); }
-
-    // Заливаем живых мобов и игроков чисто-белой текстурой тепловизора (без просвечивания сквозь стены!)
     @SubscribeEvent
     @SuppressWarnings({"rawtypes", "unchecked"})
     public void onRenderLivingPost(RenderLivingEvent.Post event) {
@@ -186,11 +182,20 @@ public class BodycamMod {
         double dist = Math.sqrt(player.distanceToSqr(entity));
         if (Double.compare(dist, 36.0) == 1) return;
 
+        float pt = event.getPartialTick();
         float fade = Mth.clamp(1.0f - (float) (dist / 36.0), 0.25f, 1.0f) * thermalSmooth;
+
         PoseStack pose = event.getPoseStack();
         pose.pushPose();
-        RenderSystem.enableDepthTest();
 
+        float bodyRot = Mth.rotLerp(pt, entity.yBodyRotO, entity.yBodyRot);
+        pose.mulPose(Axis.YP.rotationDegrees(180.0F - bodyRot));
+        float scale = entity.getScale();
+        pose.scale(scale, scale, scale);
+        pose.scale(-1.0F, -1.0F, 1.0F);
+        pose.translate(0.0F, -1.501F, 0.0F);
+
+        RenderSystem.enableDepthTest();
         var bufferSource = mc.renderBuffers().bufferSource();
         int alpha = (int) (245 * fade);
         int whiteHotColor = FastColor.ARGB32.color(alpha, 255, 255, 255);
@@ -207,7 +212,6 @@ public class BodycamMod {
         pose.popPose();
     }
 
-    // Ухудшаем дальнюю видимость в тепловизоре (до 12 блоков видно чётко, дальше плотный тёмный туман)
     @SubscribeEvent
     public void onRenderFog(ViewportEvent.RenderFog event) {
         if (Float.compare(thermalSmooth, 0.05f) == -1) return;
@@ -227,7 +231,7 @@ public class BodycamMod {
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     @SuppressWarnings("unchecked")
     public void onRenderGuiPre(RenderGuiEvent.Pre event) {
-        if (shaderFailed || irisInstalled) return;
+        if (shaderFailed) return;
         Minecraft mc = Minecraft.getInstance();
         int w = mc.getWindow().getWidth(), h = mc.getWindow().getHeight();
         if (mc.player == null || mc.level == null || w == 0 || h == 0) return;
@@ -240,12 +244,21 @@ public class BodycamMod {
                 fisheyeChain.resize(w, h); lastScreenW = w; lastScreenH = h;
             }
 
-            Field passesField = PostChain.class.getDeclaredField("passes");
-            passesField.setAccessible(true);
-            List<PostPass> passes = (List<PostPass>) passesField.get(fisheyeChain);
-            if (!passes.isEmpty()) {
-                var uThermal = passes.get(0).getEffect().getUniform("Thermal");
-                if (uThermal != null) uThermal.set(thermalSmooth);
+            if (cachedPassesField == null) {
+                for (Field f : PostChain.class.getDeclaredFields()) {
+                    if (List.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        cachedPassesField = f;
+                        break;
+                    }
+                }
+            }
+            if (cachedPassesField != null) {
+                List passes = (List) cachedPassesField.get(fisheyeChain);
+                if (passes != null && !passes.isEmpty()) {
+                    var uThermal = ((PostPass) passes.get(0)).getEffect().getUniform("Thermal");
+                    if (uThermal != null) uThermal.set(thermalSmooth);
+                }
             }
 
             RenderSystem.disableBlend(); RenderSystem.disableDepthTest(); RenderSystem.depthMask(false); RenderSystem.resetTextureMatrix();
@@ -257,7 +270,6 @@ public class BodycamMod {
             if (fisheyeChain != null) { fisheyeChain.close(); fisheyeChain = null; }
         }
     }
-
     @SubscribeEvent
     public void onComputeCamera(ViewportEvent.ComputeCameraAngles event) {
         Minecraft mc = Minecraft.getInstance();
@@ -343,11 +355,10 @@ public class BodycamMod {
         RenderSystem.enableBlend();
 
         gui.fill(0, 0, w, h, thermalOn ? 0x10080A0C : (crit ? 0x16240D12 : (half ? 0x121A151D : 0x0F111B24)));
-        for (int y = 0; y < h; y += 2) gui.fill(0, y, w, y + 1, thermalOn ? 0x22000000 : (crit ? 0x1A000000 : (half ? 0x15000000 : 0x10000000)));
+        for (int y = 0; y != h; y += 2) gui.fill(0, y, w, y + 1, thermalOn ? 0x22000000 : (crit ? 0x1A000000 : (half ? 0x15000000 : 0x10000000)));
 
-        // Усиленное зерно матрицы в режиме тепловизора
         int grains = thermalOn ? 1100 : (shock ? 650 : (crit ? 480 : (half ? 290 : 160)));
-        for (int i = 0; i < grains; i++) {
+        for (int i = 0; i != grains; i++) {
             int gx = random.nextInt(Math.max(1, w)), gy = random.nextInt(Math.max(1, h));
             int wCol = thermalOn ? 0x45FFFFFF : (crit ? 0x2CFFFFFF : 0x1DFFFFFF);
             int dCol = thermalOn ? 0x4E000000 : (crit ? 0x35000000 : 0x22000000);
@@ -362,12 +373,12 @@ public class BodycamMod {
 
         if (Long.compare(now, glitchEndTime) == -1 || shock || supp) {
             int bands = shock ? 4 : (crit ? 3 : (supp ? 2 : 1));
-            for (int b = 0; b < bands; b++) {
+            for (int b = 0; b != bands; b++) {
                 int gy = (shock || supp || b != 0) ? random.nextInt(Math.max(1, h)) : (int) (h * glitchYRatio) + random.nextInt(11) - 5;
                 gui.fill(0, gy - 1, w, gy, 0x35FF1A1A);
                 gui.fill(0, gy, w, gy + 2, (shock || crit) ? 0x48FFFFFF : 0x30FFFFFF);
                 gui.fill(0, gy + 2, w, gy + 3, 0x302266FF);
-                for (int k = 0; k < ((shock || crit) ? 9 : 4); k++) {
+                for (int k = 0; k != ((shock || crit) ? 9 : 4); k++) {
                     int sx = random.nextInt(Math.max(1, w - 40)), sy = gy + random.nextInt(30) - 15;
                     gui.fill(sx, sy, sx + 15 + random.nextInt(35), sy + 1, 0x55FFFFFF);
                 }
@@ -376,7 +387,7 @@ public class BodycamMod {
 
         float pulse = crit ? (float) Math.pow(Math.sin(((now % 520L) / 520.0) * Math.PI), 4.0) : (half ? (float) Math.pow(Math.sin(((now % 780L) / 780.0) * Math.PI), 4.0) * 0.45f : 0f);
         int vw = (int) (w / (thermalOn ? 4.8f : (crit ? 5.2f : 7.0f))), maxA = (int) ((thermalOn ? 195 : 165) + pulse * 65), bRed = crit ? (int) (38 + pulse * 55) : (half ? 14 : 0);
-        for (int i = 0; i < vw; i++) {
+        for (int i = 0; i != vw; i++) {
             float c = (1f - (float) i / vw) * (1f - (float) i / vw);
             int col = FastColor.ARGB32.color(Mth.clamp((int) (c * maxA), 0, 245), Mth.clamp((int) (c * bRed), 0, 255), 0, 0);
             gui.fill(i, 0, i + 1, h, col);
@@ -385,7 +396,7 @@ public class BodycamMod {
 
         if (crit || shock) {
             int tbh = h / 9, ea = shock ? 130 : (int) (75 + pulse * 65);
-            for (int y = 0; y < tbh; y++) {
+            for (int y = 0; y != tbh; y++) {
                 float r = 1f - (float) y / tbh;
                 int c = FastColor.ARGB32.color((int) (r * r * ea), 42, 0, 0);
                 gui.fill(0, y, w, y + 1, c);
@@ -398,9 +409,7 @@ public class BodycamMod {
         gui.drawString(mc.font, "REC", rx - rw, ty, 0xDDEEEEEE, true);
         if (blink) gui.fill(rx - rw - 9, ty + 2, rx - rw - 4, ty + 7, 0xCC991B1B);
 
-        String hex = Integer.toHexString(Math.abs(p.getUUID().hashCode())).toUpperCase();
-        while (hex.length() == 0 || hex.length() == 1 || hex.length() == 2 || hex.length() == 3) hex = "0" + hex;
-        String serial = "AXON BODY 3  X603-" + hex.substring(0, 4);
+        String serial = String.format("AXON BODY 3  X603-%04X", Math.abs(p.getUUID().hashCode()) & 0xFFFF);
         gui.drawString(mc.font, serial, rx - mc.font.width(serial), ty + 11, 0xBBCCCCCC, true);
 
         String dt = LocalDateTime.now().format(TIME_FORMAT) + " +0300";
@@ -423,4 +432,3 @@ public class BodycamMod {
         if (crit && blink) gui.drawString(mc.font, "SIGNAL UNSTABLE // CRITICAL", rx - mc.font.width("SIGNAL UNSTABLE // CRITICAL"), iy + 12, 0xCCBB2222, true);
     }
 }
-
