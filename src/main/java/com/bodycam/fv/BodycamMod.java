@@ -73,7 +73,6 @@ public class BodycamMod {
     private final IntOpenHashSet seenProjectiles = new IntOpenHashSet();
     private final Item[] lastHotbarItems = new Item[9];
     private final int[] lastHotbarCounts = new int[9];
-
     public BodycamMod(IEventBus modEventBus) {
         modEventBus.addListener((RegisterKeyMappingsEvent e) -> e.register(THERMAL_KEY));
         NeoForge.EVENT_BUS.register(this);
@@ -171,7 +170,6 @@ public class BodycamMod {
 
     @SubscribeEvent
     public void onMouseScroll(InputEvent.MouseScrollingEvent e) { lastHudInteractTime = System.currentTimeMillis(); }
-
     @SubscribeEvent
     @SuppressWarnings({"rawtypes", "unchecked"})
     public void onRenderLivingPost(RenderLivingEvent.Post event) {
@@ -179,7 +177,7 @@ public class BodycamMod {
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
         LivingEntity entity = event.getEntity();
-        if (player == null || entity == player) return;
+        if (player == null || entity == player || entity instanceof Player) return;
 
         double dist = Math.sqrt(player.distanceToSqr(entity));
         if (Double.compare(dist, 36.0) == 1) return;
@@ -204,6 +202,46 @@ public class BodycamMod {
         LivingEntityRenderer renderer = event.getRenderer();
 
         renderer.getModel().renderToBuffer(
+                pose,
+                bufferSource.getBuffer(RenderType.entityTranslucent(getWhiteTexture())),
+                15728880,
+                OverlayTexture.NO_OVERLAY,
+                whiteHotColor
+        );
+        bufferSource.endBatch();
+        pose.popPose();
+    }
+
+    @SubscribeEvent
+    public void onRenderPlayerPost(RenderPlayerEvent.Post event) {
+        if (Float.compare(thermalSmooth, 0.05f) == -1) return;
+        Minecraft mc = Minecraft.getInstance();
+        Player localPlayer = mc.player;
+        Player targetPlayer = event.getEntity();
+        if (localPlayer == null || targetPlayer == localPlayer || targetPlayer.isInvisible()) return;
+
+        double dist = Math.sqrt(localPlayer.distanceToSqr(targetPlayer));
+        if (Double.compare(dist, 36.0) == 1) return;
+
+        float pt = event.getPartialTick();
+        float fade = Mth.clamp(1.0f - (float) (dist / 36.0), 0.25f, 1.0f) * thermalSmooth;
+
+        PoseStack pose = event.getPoseStack();
+        pose.pushPose();
+
+        float bodyRot = Mth.rotLerp(pt, targetPlayer.yBodyRotO, targetPlayer.yBodyRot);
+        pose.mulPose(Axis.YP.rotationDegrees(180.0F - bodyRot));
+        float scale = targetPlayer.getScale();
+        pose.scale(scale, scale, scale);
+        pose.scale(-1.0F, -1.0F, 1.0F);
+        pose.translate(0.0F, -1.501F, 0.0F);
+
+        RenderSystem.enableDepthTest();
+        var bufferSource = mc.renderBuffers().bufferSource();
+        int alpha = (int) (245 * fade);
+        int whiteHotColor = FastColor.ARGB32.color(alpha, 255, 255, 255);
+
+        event.getRenderer().getModel().renderToBuffer(
                 pose,
                 bufferSource.getBuffer(RenderType.entityTranslucent(getWhiteTexture())),
                 15728880,
@@ -272,7 +310,6 @@ public class BodycamMod {
             if (fisheyeChain != null) { fisheyeChain.close(); fisheyeChain = null; }
         }
     }
-
     @SubscribeEvent
     public void onComputeCamera(ViewportEvent.ComputeCameraAngles event) {
         Minecraft mc = Minecraft.getInstance();
@@ -322,8 +359,8 @@ public class BodycamMod {
         float swayY = -Math.abs(Mth.sin(t)) * (0.004f + (float) spd * 0.06f) + lagPitch * 0.0025f;
 
         event.getPoseStack().translate(0.16f + swayX, -0.14f + swayY, -0.05f);
-        event.getPoseStack().mulPose(Axis.YP.rotationDegrees(12.0f));
-        event.getPoseStack().mulPose(Axis.ZP.rotationDegrees(8.0f));
+        event.getPoseStack().mulPose(Axis.YP.rotationDegrees(28.0f));
+        event.getPoseStack().mulPose(Axis.XP.rotationDegrees(-10.0f));
     }
 
     private boolean isHud(ResourceLocation n) {
